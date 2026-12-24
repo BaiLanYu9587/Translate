@@ -13,8 +13,7 @@ cooldown_ms = 2000
 # 鼠标位于主屏顶端排除区时不触发；0 表示关闭。
 mouse_top_exclusion_px = 50
 show_progress = true
-# 兼容原生 Edit 白名单。跨应用自动识别及排除规则见同目录 input_boxes.toml。
-auto_replace_apps = []
+# 输入框回填授权与排除规则见同目录 input_boxes.toml。
 
 [storage]
 # 分别设为 0 可禁用内存缓存、磁盘缓存和对话上下文。
@@ -38,8 +37,13 @@ model = "gpt-4.1-mini"
 key_env = "OPENAI_API_KEY"
 # 也可直接填写密钥；api_key 优先于环境变量和 Windows 凭据。
 # api_key = "在这里填写 API 密钥"
-# OpenAI 兼容服务在这里指定 API 根地址：
+# OpenAI 兼容网关的 API 根地址：
 # base_url = "https://api.example.com/v1"
+# 支持的思考参数取决于模型和网关，只填写当前服务支持的字段。
+# [providers.params]
+# reasoning = { enabled = false }     # OpenRouter 示例
+# reasoning_effort = "low"            # OpenAI 兼容接口示例
+# temperature = 0.2
 
 # [[providers]]
 # name = "anthropic"
@@ -53,5 +57,5 @@ key_env = "OPENAI_API_KEY"
 # model = "gemini-2.5-flash"
 # key_env = "GEMINI_API_KEY"
 
-# `init` 生成的配置还会附上 [prompt].template 完整原版提示词，
-# 可直接编辑，并在控制台用 reload 重新加载。
+# 自定义提示词放在 [prompt] 的 template，须保留 {original_text}。
+# 保存后在程序控制台输入 reload。

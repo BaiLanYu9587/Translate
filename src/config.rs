@@ -1,6 +1,6 @@
 use crate::{api::ProviderConfig, logging, prompt, quality, upstream};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -10,9 +10,7 @@ use std::{
 };
 use whatlang::Lang;
 
-const TEMPLATE: &str = include_str!("../config.example.toml");
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
     pub mode: u16,
@@ -22,16 +20,16 @@ pub(crate) struct Config {
     pub proxy: Option<String>,
     pub hotkey: HotkeyConfig,
     pub storage: Storage,
+    pub providers: Vec<ProviderConfig>,
     pub modes: Vec<Mode>,
     pub prompt: PromptConfig,
-    pub providers: Vec<ProviderConfig>,
-    #[serde(skip)]
+    #[serde(rename = "runtime", skip_serializing_if = "Option::is_none")]
     pub upstream: Option<upstream::Options>,
-    #[serde(skip)]
     pub logging: logging::Settings,
+    #[serde(rename = "quality", skip_serializing_if = "Option::is_none")]
+    pub quality_rules: Option<toml::Table>,
     #[serde(skip)]
     pub quality: quality::Settings,
-    #[serde(skip)]
     pub progress: ProgressStyle,
     #[serde(skip)]
     pub warnings: Vec<&'static str>,
@@ -52,6 +50,7 @@ impl Default for Config {
             providers: Vec::new(),
             upstream: None,
             logging: logging::Settings::default(),
+            quality_rules: None,
             quality: quality::Settings::default(),
             progress: ProgressStyle::default(),
             warnings: Vec::new(),
@@ -59,7 +58,8 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct ProgressStyle {
     pub width: i32,
     pub height: i32,
@@ -84,7 +84,7 @@ impl Default for ProgressStyle {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PromptConfig {
     pub template: Cow<'static, str>,
@@ -100,7 +100,7 @@ impl Default for PromptConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct HotkeyConfig {
     pub taps: u8,
@@ -124,7 +124,7 @@ impl Default for HotkeyConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Storage {
     pub memory_entries: usize,
@@ -150,16 +150,16 @@ impl Default for Storage {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Mode {
     pub id: u16,
     pub name: String,
-    #[serde(deserialize_with = "read_lang")]
+    #[serde(deserialize_with = "read_lang", serialize_with = "write_lang")]
     pub source: Lang,
-    #[serde(deserialize_with = "read_lang")]
+    #[serde(deserialize_with = "read_lang", serialize_with = "write_lang")]
     pub target: Lang,
-    #[serde(deserialize_with = "read_lang")]
+    #[serde(deserialize_with = "read_lang", serialize_with = "write_lang")]
     pub fallback: Lang,
     pub style: String,
     pub source_name: Option<String>,
@@ -170,6 +170,10 @@ pub(crate) struct Mode {
 fn read_lang<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Lang, D::Error> {
     let code = String::deserialize(de)?;
     Lang::from_code(&code).ok_or_else(|| serde::de::Error::custom(format!("未知语言代码：{code}")))
+}
+
+fn write_lang<S: serde::Serializer>(lang: &Lang, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(lang.code())
 }
 
 fn built_in_modes() -> Vec<Mode> {
@@ -210,17 +214,11 @@ fn built_in_modes() -> Vec<Mode> {
 
 impl Config {
     pub(crate) fn load(path: &Path) -> Result<Self> {
-        if !is_toml(path) {
-            let config = upstream::load(path).inspect_err(|_| {
-                app_log!(error, "无法解析 YAML 配置，未应用新配置。");
-            })?;
-            config.validate()?;
-            return Ok(config);
-        }
+        require_toml(path)?;
         let text = fs::read_to_string(path)
             .with_context(|| format!("读取配置失败：{}", path.display()))?;
         // TOML diagnostics may quote the original line, including an inline API key.
-        let config: Self = toml::from_str(&text).map_err(|error| {
+        let mut config: Self = toml::from_str(&text).map_err(|error| {
             app_log!(error, "无法解析 TOML 配置，未应用新配置。");
             let location = error
                 .span()
@@ -236,11 +234,19 @@ impl Config {
                 path.display()
             )
         })?;
+        if let Some(options) = &mut config.upstream {
+            options.bind_paths(base_dir(path), &config.storage)?;
+        }
+        if let Some(rules) = &config.quality_rules {
+            let rules = serde_yaml::to_value(rules)
+                .map_err(|_| anyhow::anyhow!("质量规则格式无效"))?;
+            config.quality = quality::Settings::from_yaml(&rules, &rules)?;
+        }
         config.validate()?;
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         app_log!(trace, "校验提示词、热键、缓存、模式和模型设置。");
         prompt::validate(&self.prompt.template)?;
         ensure!(
@@ -296,6 +302,9 @@ impl Config {
         let mut names = HashSet::new();
         for provider in &self.providers {
             validate_provider_name(&provider.name)?;
+            if let Some(name) = &provider.credential_name {
+                validate_provider_name(name)?;
+            }
             ensure!(
                 names.insert(provider.name.to_ascii_lowercase()),
                 "提供商名称重复：{}",
@@ -316,6 +325,23 @@ impl Config {
                 );
             }
         }
+        let style = self.progress;
+        ensure!(
+            (8..=128).contains(&style.width)
+                && (8..=128).contains(&style.height)
+                && style.radius > 0
+                && style.stroke > 0
+                && i32::from(style.radius) * 2 + i32::from(style.stroke)
+                    <= style.width.min(style.height)
+                && (16..=5000).contains(&style.interval_ms)
+                && style.accent.is_none_or(|color| color <= 0xffffff)
+                && style.border <= 0xffffff,
+            "progress 尺寸、配色或动画间隔无效"
+        );
+        ensure!(
+            self.logging.cleanup_interval.is_finite() && self.logging.cleanup_interval > 0.0,
+            "logging.cleanup_interval 必须大于 0"
+        );
         app_log!(
             debug,
             "配置校验通过：模式 {}，触发次数 {}，冷却 {} ms。",
@@ -355,7 +381,13 @@ pub(crate) fn validate_provider_name(name: &str) -> Result<()> {
 }
 
 pub(crate) fn default_path() -> PathBuf {
-    PathBuf::from("config").join("config.yaml")
+    let root = PathBuf::from("config.toml");
+    let previous = PathBuf::from("config").join("config.toml");
+    if !root.exists() && (previous.exists() || previous.with_extension("yaml").is_file()) {
+        previous
+    } else {
+        root
+    }
 }
 
 pub(crate) fn fallback_path() -> Result<PathBuf> {
@@ -363,7 +395,7 @@ pub(crate) fn fallback_path() -> Result<PathBuf> {
         .context("无法确定配置目录，请使用 --config 指定路径")?
         .join(".multitranslator")
         .join("config")
-        .join("config.yaml"))
+        .join("config.toml"))
 }
 
 pub(crate) fn valid_app_path(path: &Path) -> bool {
@@ -378,9 +410,13 @@ pub(crate) fn valid_app_path(path: &Path) -> bool {
             .any(|&byte| matches!(byte, 0 | b'*' | b'?'))
 }
 
-pub(crate) fn is_toml(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|value| value.eq_ignore_ascii_case("toml"))
+fn require_toml(path: &Path) -> Result<()> {
+    ensure!(
+        path.extension()
+            .is_some_and(|value| value.eq_ignore_ascii_case("toml")),
+        "配置须为 .toml；旧 YAML 请先用 migrate 转换"
+    );
+    Ok(())
 }
 
 pub(crate) fn base_dir(path: &Path) -> &Path {
@@ -390,22 +426,61 @@ pub(crate) fn base_dir(path: &Path) -> &Path {
 }
 
 pub(crate) fn init(path: &Path) -> Result<bool> {
-    if !is_toml(path) {
-        return upstream::init(path);
+    require_toml(path)?;
+    if path.is_file() {
+        return Ok(false);
     }
-    fs::create_dir_all(base_dir(path))
-        .with_context(|| format!("无法创建配置目录：{}", base_dir(path).display()))?;
-    match fs::File::create_new(path) {
-        Ok(mut file) => {
-            file.write_all(TEMPLATE.as_bytes())
-                .context("写入配置失败")?;
-            writeln!(file, "\n[prompt]\n# 原版翻译提示词：编辑正文，保留所需的变量及 {{original_text}}。\ntemplate = '''\n{}'''", prompt::DEFAULT_TEMPLATE)
-                .context("写入提示词模板失败")?;
-            Ok(true)
-        }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists && path.is_file() => Ok(false),
-        Err(err) => Err(err).with_context(|| format!("无法创建配置：{}", path.display())),
+    create(path, &upstream::current_defaults()?)
+}
+
+pub(crate) fn init_default(path: &Path) -> Result<bool> {
+    let legacy = path.with_extension("yaml");
+    if !path.exists() && legacy.is_file() {
+        return upstream::migrate(&legacy, path).map(|()| true);
     }
+    init(path)
+}
+
+pub(crate) fn create(path: &Path, config: &Config) -> Result<bool> {
+    require_toml(path)?;
+    config.validate()?;
+    let text = toml::to_string_pretty(config)
+        .map_err(|_| anyhow::anyhow!("无法转换为 TOML；请检查配置值是否受 TOML 支持"))?;
+    fs::create_dir_all(base_dir(path)).context("无法创建配置目录")?;
+    let mut scratch = tempfile::NamedTempFile::new_in(base_dir(path))?;
+    scratch.write_all(b"# Models: [[providers]]; custom request parameters: [providers.params].\n")?;
+    scratch.write_all(text.as_bytes()).context("写入配置失败")?;
+    match scratch.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists && path.is_file() => Ok(false),
+        Err(error) => Err(error.error).context("保存配置失败"),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn save_value(path: &Path, key: &str, value: impl std::fmt::Display) -> Result<()> {
+    let mut text = fs::read_to_string(path).context("读取 TOML 配置失败")?;
+    let document: HashMap<String, toml::Spanned<toml::Value>> =
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("TOML 格式无效，未改写配置"))?;
+    if let Some(field) = document.get(key) {
+        text.replace_range(field.span(), &value.to_string());
+    } else {
+        text.insert_str(0, &format!("{key} = {value}\n"));
+    }
+    let mut scratch = tempfile::NamedTempFile::new_in(base_dir(path))?;
+    scratch.write_all(text.as_bytes())?;
+    scratch.persist(path).context("保存 TOML 配置失败")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn save_mode(path: &Path, mode: u16) -> Result<()> {
+    save_value(path, "mode", mode)
+}
+
+#[cfg(windows)]
+pub(crate) fn save_direction_detection(path: &Path, enabled: bool) -> Result<()> {
+    save_value(path, "direction_detection", enabled)
 }
 
 #[cfg(test)]
@@ -432,46 +507,52 @@ mod tests {
     }
 
     #[test]
-    fn both_config_formats_default_to_copy_only_and_require_full_exe_paths() -> Result<()> {
+    fn generated_config_defaults_to_copy_only_and_requires_full_exe_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
         let trusted = dir.path().join("Trusted Editor.EXE");
-        for is_yaml in [false, true] {
-            let path = dir.path().join(if is_yaml {
-                "config.yaml"
-            } else {
-                "config.toml"
-            });
-            init(&path)?;
-            assert!(Config::load(&path)?.hotkey.auto_replace_apps.is_empty());
-            let save = |entry: &Path| -> Result<()> {
-                let content = if is_yaml {
-                    format!(
-                        "keyboard_listener:\n  auto_replace_apps: {}\n",
-                        serde_json::to_string(&[entry])?
-                    )
-                } else {
-                    let entry = toml::Value::String(entry.to_string_lossy().into_owned());
-                    format!("[hotkey]\nauto_replace_apps = [{entry}]\n")
-                };
-                Ok(fs::write(&path, content)?)
-            };
-            save(&trusted)?;
-            assert_eq!(
-                Config::load(&path)?.hotkey.auto_replace_apps,
-                [trusted.clone()]
-            );
-            for invalid in [
-                PathBuf::from("Editor.exe"),
-                dir.path().join("*").join("Editor.exe"),
-                dir.path().join("Editor.lnk"),
-            ] {
-                save(&invalid)?;
-                let error = Config::load(&path)
-                    .err()
-                    .expect("unsupported path must be rejected");
-                assert!(format!("{error:#}").contains("auto_replace_apps"));
-            }
+        assert!(init(&path)?);
+        let initial = fs::read(&path)?;
+        assert!(!init(&path)?);
+        assert_eq!(fs::read(&path)?, initial);
+        let config = Config::load(&path)?;
+        assert!(config.hotkey.auto_replace_apps.is_empty());
+        assert_eq!(config.modes.len(), 15);
+        assert_eq!(config.providers[0].name, "gemini_provider");
+        assert!(!path.with_extension("yaml").exists());
+        let save = |entry: &Path| -> Result<()> {
+            let entry = toml::Value::String(entry.to_string_lossy().into_owned());
+            Ok(fs::write(&path, format!("[hotkey]\nauto_replace_apps = [{entry}]\n"))?)
+        };
+        save(&trusted)?;
+        assert_eq!(Config::load(&path)?.hotkey.auto_replace_apps, [trusted]);
+        for invalid in [
+            PathBuf::from("Editor.exe"),
+            dir.path().join("*").join("Editor.exe"),
+            dir.path().join("Editor.lnk"),
+        ] {
+            save(&invalid)?;
+            let error = Config::load(&path).err().expect("unsupported path must be rejected");
+            assert!(format!("{error:#}").contains("auto_replace_apps"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saving_top_level_values_does_not_touch_prompt_text_or_comments() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let initial = "mode = 1 # comment\r\n[prompt]\r\ntemplate = '''\r\nmode = 8\r\n{original_text}\r\n'''\r\n";
+        fs::write(&path, initial)?;
+        save_value(&path, "mode", 9)?;
+        save_value(&path, "direction_detection", true)?;
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            format!("direction_detection = true\n{}", initial.replacen("mode = 1", "mode = 9", 1))
+        );
+        let config = Config::load(&path)?;
+        assert_eq!(config.mode, 9);
+        assert!(config.direction_detection);
         Ok(())
     }
 

@@ -1508,8 +1508,8 @@ mod tests {
     use super::*;
 
     fn delayed_store(root: &Path, memory_entries: usize, disk_entries: u32) -> Result<Store> {
-        let cfg = root.join("config/config.yaml");
-        crate::upstream::init(&cfg)?;
+        let cfg = root.join("config.toml");
+        crate::config::init(&cfg)?;
         let mut config = crate::config::Config::load(&cfg)?;
         let options = config.upstream.as_mut().unwrap();
         options.cache_write_delay = DAY as f64;
@@ -1591,8 +1591,8 @@ mod tests {
     #[test]
     fn disabled_translation_store_does_not_create_a_writer_or_database() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cfg = root.path().join("config/config.yaml");
-        crate::upstream::init(&cfg)?;
+        let cfg = root.path().join("config.toml");
+        crate::config::init(&cfg)?;
         let mut config = crate::config::Config::load(&cfg)?;
         let options = config.upstream.as_mut().unwrap();
         options.store_enabled = false;
@@ -2059,8 +2059,8 @@ mod tests {
     #[test]
     fn file_history_expiry_is_lazy_and_does_not_discard_a_newer_memory_turn() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cfg = root.path().join("config/config.yaml");
-        crate::upstream::init(&cfg)?;
+        let cfg = root.path().join("config.toml");
+        crate::config::init(&cfg)?;
         let config = crate::config::Config::load(&cfg)?;
         let mut store = Store::new(root.path(), &config.storage, config.upstream.as_ref())?;
         let direction = crate::prompt::direction("你好", config.mode(1)?, &config.quality);
@@ -2130,8 +2130,8 @@ mod tests {
     #[test]
     fn window_instance_history_never_touches_disk_even_with_persistence_enabled() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cfg = root.path().join("config/config.yaml");
-        crate::upstream::init(&cfg)?;
+        let cfg = root.path().join("config.toml");
+        crate::config::init(&cfg)?;
         let config = crate::config::Config::load(&cfg)?;
         let open = || Store::new(root.path(), &config.storage, config.upstream.as_ref());
         let mut store = open()?;
@@ -2149,8 +2149,8 @@ mod tests {
     #[test]
     fn owned_history_keeps_recorded_languages_and_cleanup_spares_unowned_files() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cfg = root.path().join("config").join("config.yaml");
-        crate::upstream::init(&cfg)?;
+        let cfg = root.path().join("config.toml");
+        crate::config::init(&cfg)?;
         let config = crate::config::Config::load(&cfg)?;
         let mut store = Store::new(root.path(), &config.storage, config.upstream.as_ref())?;
         let key = [1; 32];

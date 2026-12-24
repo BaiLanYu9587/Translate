@@ -23,18 +23,39 @@
 
 ## 配置
 
-默认配置随 EXE 内置。`init` 在当前目录的 `config/` 下创建以下文件，不覆盖已有文件。默认目录不可写时会尝试 `~/.multitranslator/config/`；也可在各条命令中用 `--config` 指定主配置路径，其余文件从同一目录读取。若 `init` 输出了不同的位置，后续命令用 `--config` 指向该位置的 `config.yaml`。
+`init` 默认在当前目录创建 `config.toml` 和 `input_boxes.toml`，不覆盖已有文件。`config.toml` 包含模型、模式、提示词、热键、网络、日志和缓存设置；`input_boxes.toml` 只管回填授权和撤销。`edit` 或 `edit models` 都打开当前主配置，`settings` 可查看它的路径。保存后输入 `reload`。
 
-| 文件 | 设置 |
-| --- | --- |
-| `config.yaml` | 模式编号、键盘与进度提示、语言检测阈值、质量评分、缓存、代理、超时、重试、方向判定和日志保留 |
-| `mode_config.yaml` | 翻译模式、语言对、语气、文字特征、质量规则和提示词模板 |
-| `models.yaml` | 提供商、API 地址、模型列表和请求参数 |
-| `input_boxes.toml` | 输入框回填授权、排除规则、撤销与重做 |
+已有的根目录 `config.toml` 优先使用。没有它时，程序也识别 `config/config.toml`；如果只有旧 YAML，会将主配置、模式和模型转换为同目录的 `config/config.toml`，原文件保留。也可手动转换到另一个文件：
 
-`models.yaml` 的提供商名称以 `_provider` 结尾，`api_mode` 为 `openai`、`anthropic` 或 `gemini`。配置所需的 `api_base`、`models` 和模型参数 `params`。推荐用 `key set <提供商名>` 把密钥存到 Windows 凭据管理器，或用 `key_env` 指定环境变量名。也可在 `api_key` 填写原始密钥，请勿提交或分享含明文密钥的配置。`key remove <提供商名>` 删除已保存的凭据；若配置了 `credential_name`，这两个命令使用该名称。API 地址支持 HTTPS 和本机回环 HTTP；只将密钥交给信任的网关。
+```powershell
+.\space-translate.exe --config .\config\imported.toml migrate .\config\config.yaml
+.\space-translate.exe --config .\config\imported.toml run
+```
 
-`mode_config.yaml` 的 `prompt_template` 必须包含 `{original_text}`。语言、风格和上下文占位符可参考内置模板；只有保留 `{dialogue_history}`，请求才会包含会话历史。`direction_detection` 默认关闭，开启后用于中日、中韩特殊语言对。控制台输入 `mode 9` 或直接输入 `9` 会即时切换并保存 `translation_mode`。编辑配置后输入 `reload`。
+回填规则从主配置旁的 `input_boxes.toml` 读取。显式指定主配置时，后续命令继续使用同一个 `--config` 路径。
+
+### 模型与思考参数
+
+每个 `[[providers]]` 定义一个模型。把模型自己的扩展字段放在其下方的 `[providers.params]`，不影响其他模型。例如 OpenRouter：
+
+```toml
+[[providers]]
+name = "openrouter"
+protocol = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "google/gemini-2.5-flash"
+key_env = "OPENROUTER_API_KEY"
+
+[providers.params]
+reasoning = { enabled = false }
+temperature = 0.2
+```
+
+参数名称以实际服务商和模型为准。OpenAI 兼容接口可配置 `reasoning_effort` 或 `max_completion_tokens`；Gemini 原生协议可配置 `thinking_config = { thinking_budget = 0 }`；Anthropic 原生协议可配置 `thinking = { type = "disabled" }`。不要把不同协议的例子混在同一个模型里。程序管理模型名、消息和流式开关，其他支持的字段按模型发送。
+
+密钥推荐用 `key set <提供商名>` 保存到 Windows 凭据管理器，或用 `key_env` 引用环境变量。若配置了 `credential_name`，多个模型可共用该凭据。不要提交含明文密钥的文件。
+
+`[prompt]` 的 `template` 必须保留 `{original_text}`；若需要上下文，也要保留 `{dialogue_history}`。`direction_detection` 默认关闭，开启后用于中日、中韩特殊语言对。控制台输入 `mode 9` 或 `9` 会即时切换并保存 `mode`。
 
 ## 输入框回填
 
@@ -54,7 +75,7 @@ path = 'D:\Apps\Editor.exe'
 controls = ['edit', 'document']
 ```
 
-路径须与实际 EXE 绝对路径一致，区分大小写。`auto_detect = false` 时只允许显式配置的应用，主配置的 `auto_replace_apps` 只授权原生 Edit，同一应用的独立规则优先。系统无法区分所有第三方应用的正文与重命名框，建议排除文件管理器。程序不会模拟全选、复制、粘贴或发送消息；按下的空格仍由当前应用处理。
+路径须与实际 EXE 绝对路径一致，区分大小写。`auto_detect = false` 时，请在 `input_boxes.toml` 中显式授权要回填的应用。系统无法区分所有第三方应用的正文与重命名框，建议排除文件管理器。程序不会模拟全选、复制、粘贴或发送消息；按下的空格仍由当前应用处理。
 
 复制时，程序在后台确认可写输入框，临时记录复制前后的文本指纹和可用的选区位置，不保存输入框全文。复制末尾一段后，可以直接连按空格，也可以先按右方向键收起选区。原文仍在时，程序只移除能核实为本次新增的空格，不清除原有缩进或尾部空格。原文被覆盖时，必须能核对原位置和前后文才回填；翻译失败时也只在能确认原文被覆盖的情况下恢复。
 
@@ -93,20 +114,20 @@ redo_enabled = true
 - 启动后直接列出全部翻译模式，`>` 标出当前模式。输入编号（例如 `8` 或 `9`）按回车切换。小窗口会精简提示，模式名称保留完整；窗口放不下时可向上滚动查看。连续切换时原位更新菜单；窗口尺寸变化、出现其他输出或无法核实菜单和输入行时，在下方重新显示，不清屏。
 - 自定义模式优先显示 `name`。内置模式仅修改提示词使用的英文名称或默认语言时，保留原有简称；自定义语言名称或风格则按配置显示。
 - 直接按回车或输入 `menu`、`modes` 可重看菜单。部分模型未启用时，菜单会提示数量，输入 `s` 查看详情。`e` 编辑主配置，`r` 重载配置，`?` 查看全部命令，`q` 退出。原有完整命令仍可用。
-- `edit modes` 编辑翻译模式，`edit models` 编辑模型，保存后输入 `reload`。`check` 会发送测试请求，可能计入模型用量。执行 `clear cache`、`clear context` 或 `clear all` 时须另输 `y` 确认，回车或输入其他命令取消。
+- `edit` 打开当前 TOML 配置，保存后输入 `reload`。`check` 会发送测试请求，可能计入模型用量。执行 `clear cache`、`clear context` 或 `clear all` 时须另输 `y` 确认，回车或输入其他命令取消。
 - `check` 和 `network` 在后台运行，不占用翻译引擎；检查期间仍可切模式和退出。同一时间只运行一个诊断。诊断显示的主机名不写入日志。
 - 普通日志显示本地时间（毫秒）、级别、模块、函数和源码行号。同一次翻译、回填及之后的撤销和重做共用任务号，例如 `[T003]`。编号每次启动重新计数。输入 `s` 查看当前日志级别。
 - 排查撤销：输入 `debug on`，重新翻译，在原输入框按 `Ctrl+Z`，再输入 `logs 100`，按同一任务号查看回填授权、记录是否建立、失效原因及写入结果。若要查看预检查、控件身份、匹配策略等更细的决策，用 `debug trace`。结束后输入 `debug off`。剪贴板读取和输入框识别可并行，耗时不能直接相加。
-- 详细日志同时显示并写入 `logs/app.log`。命令只对本次运行生效，重载后按配置恢复。可在 `config.yaml` 的 `logging` 下设置 `level: info`、`debug` 或 `trace`；省略或为 `null` 时沿用 `debug_mode`。`detail_max` 默认保留最近 1000 条 DEBUG/TRACE，不占用 INFO 和警告/错误的条数配额。文件仍按大小轮转，超过条数配额后按清理间隔整理。
+- 详细日志同时显示并写入 `logs/app.log`。命令只对本次运行生效，重载后按配置恢复。`[logging]` 的 `level` 可设为 `"info"`、`"debug"` 或 `"trace"`，默认 `"info"`。`detail_max` 默认保留最近 1000 条 DEBUG/TRACE，不占用 INFO 和警告/错误的条数配额。
 - 不记录原文、译文、提示词正文、密钥、窗口标题或普通按键。日志在后台写入，输出过慢导致队列满时会跳过部分记录并提示数量。正常退出会等待已排队的日志写完；强制结束进程可能丢失末尾记录。
-- 重新复制会中断旧的网络等待和重试，不用等到模型超时。已发送的请求仍可能计费。切换焦点或继续输入只取消回填，不取消复制译文。`keyboard_listener.space_trigger_cooldown` 和 `request_min_interval` 分别控制触发冷却和请求间隔，单位为秒。
+- 重新复制会中断旧的网络等待和重试，不用等到模型超时。已发送的请求仍可能计费。切换焦点或继续输入只取消回填，不取消复制译文。`hotkey.cooldown_ms` 控制热键冷却（毫秒），`runtime.min_request_interval` 控制请求间隔（秒）。
 - 翻译历史和回填授权分别判断。翻译触发时，优先使用 Windows UI Automation 能确认的、包含当前输入框的选中标签或列表项；同一会话重建输入框时可继续复用。否则仅在当前编辑器身份和可区分的窗口标题都可确认时启用历史。通用窗口标题、焦点变化或身份不确定时，本次不使用历史，翻译仍正常进行。不搜索整个控件树，也不读取聊天记录。
 - 支持前置计数、明确标注的未读计数（含浏览器标题中间）、带分隔符的输入状态和已识别的账号标题计数。`项目 12`、`账号 2` 及无法判断是不是计数的 `项目 (2)` 保留。不同窗口、账号、会话和模式独立；若应用对多个会话暴露完全相同的可访问身份，Windows 没有通用方法可靠区分，建议在应用标题中显示聊天和账号。
 - 排查上下文中断时，输入 `debug on`，按同一任务号查看 `会话编号`、`可用轮数`、`提示词历史轮数`，以及窗口、编辑器、标题范围和语义身份相对上次确认是否变化。编号按实际历史键分配，包含模式维度；编号复用不代表历史仍在。编号仅用于本次运行的诊断，诊断索引淘汰后可能分配新号。不记录标题、账号、原始控件标识或对话内容。
-- 桌面会话历史仅保存在内存，退出后不恢复。历史记录的是已完成的翻译，不代表消息已发送。`context_max_count` 限制轮数，`context_max_bytes` 限制发送的历史字节数（`0` 不限），超限时移除最早的完整轮次。`chat_context_cleanup_days` 控制过期，`0` 表示不过期。
+- 桌面会话历史仅保存在内存，退出后不恢复。历史记录的是已完成的翻译，不代表消息已发送。`storage.context_pairs` 限制轮数，`storage.context_max_bytes` 限制发送的历史字节数（`0` 不限）。`storage.context_expire_days` 控制历史过期，`0` 表示不过期。
 - 输入 `clear recent` 后再输入 `y`，仅清除最近一次桌面翻译所属会话及模式的内存历史；确认时若最近会话已不同，不会删除其他历史。`clear context` 清除全部对话历史，并仅删除能验证归属的历史文件。
-- SQLite 默认存放在 `data/translation_cache.db`。缓存按实际提示词、翻译模式和源/目标语言区分，由 `cache_max_entries` 和 `disk_cache_max_entries` 分别限制内存和磁盘条数。`cache_expire_days` 可独立设置译文的有效期；省略或为 `null` 时沿用 `chat_context_cleanup_days`，`0` 表示不自动过期。
-- 开启 `cache_auto_save` 后，译文可先使用，缓存按 `cache_write_delay`（秒）和 `cache_batch_size`（条）在后台写入。`save-cache`、重载和正常退出时会等待已排队的写入；强制结束进程可能丢失尚未落盘的缓存。关闭自动保存时仍可手动执行 `save-cache`。
+- SQLite 默认存放在 `data/translation_cache.db`。缓存按实际提示词、翻译模式和源/目标语言区分，`storage.memory_entries` 和 `storage.disk_entries` 分别限制内存和磁盘条数。`runtime.cache_days` 控制磁盘译文的有效期，`0` 表示不过期。
+- 开启 `runtime.cache_auto_save` 后，缓存按 `runtime.cache_write_delay`（秒）和 `runtime.cache_batch_size`（条）在后台写入。`save-cache`、重载和正常退出时会等待已排队的写入；关闭自动保存时仍可手动执行 `save-cache`。
 - SQLite 暂时忙碌或磁盘已满时，内存缓存仍可用。故障排除后可用 `save-cache` 立即尝试保存。多个实例共用数据库时，清除缓存也会使其他实例尚未保存的旧条目失效。
 - 数据库旁的 `.generation` 文件仅保存清除标记，不含原文或译文。共用数据库的进程通过它同步清除操作，正常的内存命中不查 SQLite。请勿在运行时删除、替换或编辑此文件。如需迁移缓存，请退出所有实例后复制数据库，标记文件会自动重建。
 - 翻译时进度环显示在鼠标指针正右侧，圆心与指针尖端水平对齐。右侧空间不足时移到左侧，上下边缘自动避让。尺寸和间距按指针所在显示器的 DPI 缩放。

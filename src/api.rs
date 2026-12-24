@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Protocol {
     #[serde(rename = "openai")]
@@ -19,7 +19,7 @@ pub(crate) enum Protocol {
     Gemini,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProviderConfig {
     pub name: String,
@@ -30,7 +30,6 @@ pub(crate) struct ProviderConfig {
     pub key_env: Option<String>,
     #[serde(default)]
     pub params: Map<String, Value>,
-    #[serde(skip)]
     pub credential_name: Option<String>,
 }
 
@@ -404,46 +403,44 @@ impl std::fmt::Display for Retryable {
 impl std::error::Error for Retryable {}
 
 fn model_params(protocol: Protocol, params: &Map<String, Value>) -> Map<String, Value> {
-    fn map(protocol: Protocol, params: &Map<String, Value>) -> Map<String, Value> {
-        params
-            .iter()
-            .map(|(key, value)| match value {
-                Value::Object(nested) => (key.clone(), Value::Object(map(protocol, nested))),
-                _ => {
-                    let key = match (protocol, key.as_str()) {
-                        (Protocol::Gemini, "max_tokens" | "max_completion_tokens") => {
-                            "maxOutputTokens".into()
-                        }
-                        (Protocol::Gemini, "top_p") => "topP".into(),
-                        (Protocol::OpenAi, "max_completion_tokens") => "max_tokens".into(),
-                        (Protocol::OpenAi | Protocol::Anthropic, "topP") => "top_p".into(),
-                        (Protocol::Gemini, name) => {
-                            let mut parts = name.split('_');
-                            let mut camel = parts.next().unwrap_or_default().to_owned();
-                            for part in parts {
-                                let mut chars = part.chars();
-                                if let Some(c) = chars.next() {
-                                    camel.extend(c.to_uppercase());
-                                    camel.push_str(chars.as_str());
-                                }
-                            }
-                            camel
-                        }
-                        (_, name) => name.to_owned(),
-                    };
-                    (key, value.clone())
-                }
-            })
-            .collect()
-    }
-    let mut mapped = map(protocol, params);
-    if matches!(protocol, Protocol::OpenAi | Protocol::Anthropic) {
-        for reserved in ["model", "messages", "system", "stream"] {
-            mapped.remove(reserved);
+    fn alias(params: &mut Map<String, Value>, legacy: &str, native: &str) {
+        if let Some(value) = params.remove(legacy) {
+            params.entry(native).or_insert(value);
         }
     }
-    if matches!(protocol, Protocol::Anthropic) {
-        mapped.entry("max_tokens").or_insert(Value::from(1024));
+
+    let mut mapped = params.clone();
+    match protocol {
+        Protocol::OpenAi | Protocol::Anthropic => {
+            alias(&mut mapped, "topP", "top_p");
+            for reserved in ["model", "messages", "system", "stream"] {
+                mapped.remove(reserved);
+            }
+            if matches!(protocol, Protocol::Anthropic) {
+                mapped.entry("max_tokens").or_insert(Value::from(1024));
+            }
+        }
+        Protocol::Gemini => {
+            for (legacy, native) in [
+                ("max_output_tokens", "maxOutputTokens"),
+                ("max_completion_tokens", "maxOutputTokens"),
+                ("max_tokens", "maxOutputTokens"),
+                ("top_p", "topP"),
+                ("top_k", "topK"),
+                ("thinking_config", "thinkingConfig"),
+            ] {
+                alias(&mut mapped, legacy, native);
+            }
+            if let Some(Value::Object(thinking)) = mapped.get_mut("thinkingConfig") {
+                for (legacy, native) in [
+                    ("thinking_budget", "thinkingBudget"),
+                    ("include_thoughts", "includeThoughts"),
+                    ("thinking_level", "thinkingLevel"),
+                ] {
+                    alias(thinking, legacy, native);
+                }
+            }
+        }
     }
     mapped
 }
@@ -763,8 +760,47 @@ pub(crate) mod tests {
         for (protocol, path, response) in cases {
             let (url, receiver, worker) = serve(200, "", response.to_string());
             let mut profile = config(protocol, &format!("{url}/gateway/"));
-            profile.params = json!({"topP":0.92,"temperature":0.75,"max_tokens":512,"thinking":{"type":"enabled"}})
-                .as_object().unwrap().clone();
+            profile.params = json!({
+                "topP":0.92,
+                "temperature":0.75,
+                "max_tokens":512,
+                "custom_extension":{
+                    "topP":0.4,
+                    "max_completion_tokens":7,
+                    "nested_items":[{"custom_name":true},["keep_this",0]]
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            match protocol {
+                Protocol::OpenAi => {
+                    profile
+                        .params
+                        .insert("max_completion_tokens".into(), json!(768));
+                    profile.params.insert("reasoning_effort".into(), json!("high"));
+                    profile
+                        .params
+                        .insert("reasoning".into(), json!({"enabled":false}));
+                }
+                Protocol::Anthropic => {
+                    profile.params.insert(
+                        "thinking".into(),
+                        json!({"type":"enabled","budget_tokens":256}),
+                    );
+                }
+                Protocol::Gemini => {
+                    profile.params.insert(
+                        "thinking_config".into(),
+                        json!({
+                            "thinking_budget":0,
+                            "include_thoughts":false,
+                            "thinking_level":"minimal",
+                            "custom_option":{"top_p":0.2}
+                        }),
+                    );
+                }
+            }
             let provider = Provider::new(&profile, Some("test-secret")).unwrap();
             assert_eq!(provider.name(), "test-service");
             assert_eq!(
@@ -791,7 +827,10 @@ pub(crate) mod tests {
                     );
                     assert_eq!(request.body["model"], "test-model");
                     assert_eq!(request.body["top_p"], 0.92);
-                    assert_eq!(request.body["thinking"]["type"], "enabled");
+                    assert_eq!(request.body["max_tokens"], 512);
+                    assert_eq!(request.body["max_completion_tokens"], 768);
+                    assert_eq!(request.body["reasoning_effort"], "high");
+                    assert_eq!(request.body["reasoning"], json!({"enabled":false}));
                 }
                 Protocol::Anthropic => {
                     assert!(request.headers.contains("x-api-key: test-secret\r\n"));
@@ -807,6 +846,10 @@ pub(crate) mod tests {
                     assert!(request.body.get("system").is_none());
                     assert_eq!(request.body["max_tokens"], 512);
                     assert_eq!(request.body["top_p"], 0.92);
+                    assert_eq!(
+                        request.body["thinking"],
+                        json!({"type":"enabled","budget_tokens":256})
+                    );
                 }
                 Protocol::Gemini => {
                     assert!(request.headers.contains("x-goog-api-key: test-secret\r\n"));
@@ -817,8 +860,163 @@ pub(crate) mod tests {
                     assert!(request.body.get("systemInstruction").is_none());
                     assert_eq!(request.body["generationConfig"]["maxOutputTokens"], 512);
                     assert_eq!(request.body["generationConfig"]["topP"], 0.92);
+                    assert_eq!(
+                        request.body["generationConfig"]["thinkingConfig"],
+                        json!({
+                            "thinkingBudget":0,
+                            "includeThoughts":false,
+                            "thinkingLevel":"minimal",
+                            "custom_option":{"top_p":0.2}
+                        })
+                    );
+                    assert!(
+                        request.body["generationConfig"]
+                            .get("thinking_config")
+                            .is_none()
+                    );
                 }
             }
+            let params = if matches!(protocol, Protocol::Gemini) {
+                &request.body["generationConfig"]
+            } else {
+                &request.body
+            };
+            assert_eq!(params["custom_extension"], profile.params["custom_extension"]);
+            assert!(params.get("customExtension").is_none());
+            assert_eq!(params["temperature"], 0.75);
+        }
+    }
+
+    #[test]
+    fn native_parameters_win_aliases_and_managed_fields_stay_protected() {
+        for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+            let mut profile = config(protocol, "http://localhost:1234");
+            profile.params = json!({
+                "model":"override",
+                "messages":[{"role":"system","content":"override"}],
+                "system":"override",
+                "stream":true,
+                "topP":0.9,
+                "top_p":0.2,
+                "custom_name":{"model":"nested","topP":0.8},
+                "max_completion_tokens":768
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let provider = Provider::new(&profile, None).unwrap();
+            let body = serde_json::to_value(provider.body("hello").unwrap()).unwrap();
+            assert_eq!(body["model"], "test-model");
+            assert_eq!(body["messages"], json!([{"role":"user","content":"hello"}]));
+            assert_eq!(body["stream"], false);
+            assert!(body.get("system").is_none());
+            assert!(body.get("topP").is_none());
+            assert_eq!(body["top_p"], 0.2);
+            assert_eq!(body["custom_name"], profile.params["custom_name"]);
+            assert_eq!(body["max_completion_tokens"], 768);
+            if matches!(protocol, Protocol::Anthropic) {
+                assert_eq!(body["max_tokens"], 1024);
+                profile.params.insert("max_tokens".into(), json!(0));
+                let provider = Provider::new(&profile, None).unwrap();
+                let body = serde_json::to_value(provider.body("hello").unwrap()).unwrap();
+                assert_eq!(body["max_tokens"], 0);
+            } else {
+                assert!(body.get("max_tokens").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_normalizes_only_known_aliases_and_prefers_native_fields() {
+        let mut profile = config(Protocol::Gemini, "http://localhost:1234");
+        profile.params = json!({
+            "max_tokens":10,
+            "max_completion_tokens":20,
+            "max_output_tokens":30,
+            "maxOutputTokens":40,
+            "top_p":0.9,
+            "topP":0.2,
+            "top_k":8,
+            "topK":4,
+            "thinking_config":{"thinking_budget":999},
+            "thinkingConfig":{
+                "thinking_budget":100,
+                "thinkingBudget":0,
+                "include_thoughts":true,
+                "includeThoughts":false,
+                "thinking_level":"high",
+                "thinkingLevel":"minimal",
+                "custom_name":{"thinking_budget":7}
+            },
+            "custom_name":[{"top_p":0.5,"thinking_config":{"thinking_budget":8}}],
+            "contents":"opaque nested setting",
+            "generationConfig":{"custom_name":true}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let provider = Provider::new(&profile, None).unwrap();
+        let body = serde_json::to_value(provider.body("hello").unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "contents":[{"role":"user","parts":[{"text":"hello"}]}],
+                "generationConfig":{
+                    "maxOutputTokens":40,
+                    "topP":0.2,
+                    "topK":4,
+                    "thinkingConfig":{
+                        "thinkingBudget":0,
+                        "includeThoughts":false,
+                        "thinkingLevel":"minimal",
+                        "custom_name":{"thinking_budget":7}
+                    },
+                    "custom_name":[{"top_p":0.5,"thinking_config":{"thinking_budget":8}}],
+                    "contents":"opaque nested setting",
+                    "generationConfig":{"custom_name":true}
+                }
+            })
+        );
+        for (legacy, native, value) in [
+            ("max_tokens", "maxOutputTokens", json!(5)),
+            ("max_completion_tokens", "maxOutputTokens", json!(6)),
+            ("max_output_tokens", "maxOutputTokens", json!(7)),
+            ("top_p", "topP", json!(0.4)),
+            ("top_k", "topK", json!(8)),
+        ] {
+            profile.params.clear();
+            profile.params.insert(legacy.into(), value.clone());
+            let provider = Provider::new(&profile, None).unwrap();
+            let body = serde_json::to_value(provider.body("hello").unwrap()).unwrap();
+            assert_eq!(body["generationConfig"], json!({native:value}));
+        }
+    }
+
+    #[test]
+    fn provider_config_roundtrips_nested_params_and_credential_reference_as_toml() {
+        for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Gemini] {
+            let mut profile = config(protocol, "http://localhost:1234");
+            profile.name = "custom-model-name".into();
+            profile.credential_name = Some("shared-credential".into());
+            profile.params = json!({
+                "reasoning":{"enabled":false},
+                "custom_name":[{"nested_map":{"enabled":true}},{"nested_map":{"enabled":false}}],
+                "mixed_values":[0,"value",false,[1,2]],
+                "thinking_config":{"thinking_budget":0}
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let serialized = toml::to_string(&profile).unwrap();
+            let decoded: ProviderConfig = toml::from_str(&serialized).unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(&profile).unwrap()
+            );
+            assert_eq!(decoded.name, "custom-model-name");
+            assert_eq!(decoded.credential_name.as_deref(), Some("shared-credential"));
+            assert!(decoded.api_key.is_none());
+            assert!(!serialized.contains("api_key"));
         }
     }
 

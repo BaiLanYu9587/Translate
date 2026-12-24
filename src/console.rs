@@ -6,7 +6,7 @@ use crate::{
     desktop,
     diagnostics::{self, Kind},
     engine::Engine,
-    logging, show_logs, upstream,
+    logging, show_logs,
 };
 use anyhow::{Context, Result, bail, ensure};
 use screen::{Frame, Layout};
@@ -249,9 +249,7 @@ struct Session {
     diagnostic_worker: diagnostics::Worker,
     mode: Arc<AtomicU16>,
     modes: Vec<(u16, String)>,
-    disk_mode: u16,
     direction_detection: bool,
-    disk_direction_detection: bool,
     hotkey: Arc<RwLock<desktop::Settings>>,
     pending: Option<Delete>,
     frame: Option<Frame>,
@@ -275,9 +273,7 @@ impl Session {
             path,
             mode: Arc::new(AtomicU16::new(current.mode)),
             modes: available_modes(current),
-            disk_mode: current.mode,
             direction_detection: current.direction_detection,
-            disk_direction_detection: current.direction_detection,
             hotkey: Arc::new(RwLock::new(settings)),
             diagnostics: engine.diagnostic_snapshot(),
             diagnostic_worker: diagnostics::Worker::default(),
@@ -609,11 +605,8 @@ impl Session {
     }
 
     fn set_direction_detection(&mut self, enabled: bool) -> Result<()> {
-        let saved = !config::is_toml(&self.path);
         let mut engine = self.idle()?;
-        if saved {
-            upstream::save_direction_detection(&self.path, enabled)?;
-        }
+        config::save_direction_detection(&self.path, enabled)?;
         engine.config.direction_detection = enabled;
         drop(engine);
         self.direction_detection = enabled;
@@ -623,50 +616,28 @@ impl Session {
             "特殊语言对方向判定已{}",
             if enabled { "开启" } else { "关闭" }
         );
-        self.menu(if saved {
-            "（已保存）"
-        } else {
-            "（仅本次运行）"
-        })
+        self.menu("（已保存）")
     }
 
     fn select_mode(&mut self, id: u16) -> Result<()> {
         self.mode_name(id)?;
-        let saved = !config::is_toml(&self.path);
         let current = self.mode.load(Ordering::Acquire);
-        if saved {
-            upstream::save_mode(&self.path, id)?;
-        }
+        config::save_mode(&self.path, id)?;
         self.mode.store(id, Ordering::Release);
         if current != id {
             app_log!(info, target: logging::MENU_EVENT, "翻译模式已切换：{id}");
         }
         self.menu(if current == id {
             "（未变更）"
-        } else if saved {
-            "（已保存）"
         } else {
-            "（仅本次运行）"
+            "（已保存）"
         })
     }
 
     fn reload(&mut self) -> Result<()> {
         let mut engine = idle_engine(&self.engine)?;
         let dir = config::base_dir(&self.path);
-        let mut config = Config::load(&self.path)?;
-        let disk_mode = config.mode;
-        let disk_direction_detection = config.direction_detection;
-        let selected = self.mode.load(Ordering::Acquire);
-        if config::is_toml(&self.path)
-            && disk_mode == self.disk_mode
-            && config.mode(selected).is_ok()
-        {
-            config.mode = selected;
-        }
-        if config::is_toml(&self.path) && disk_direction_detection == self.disk_direction_detection
-        {
-            config.direction_detection = self.direction_detection;
-        }
+        let config = Config::load(&self.path)?;
         let settings =
             desktop_settings(&config).load_inputs(&self.path.with_file_name("input_boxes.toml"))?;
         if let Err(err) = engine.store.drain_writes() {
@@ -688,9 +659,7 @@ impl Session {
         *self.hotkey.write().unwrap() = settings;
         self.mode.store(next.config.mode, Ordering::Release);
         self.modes = available_modes(&next.config);
-        self.disk_mode = disk_mode;
         self.direction_detection = next.config.direction_detection;
-        self.disk_direction_detection = disk_direction_detection;
         self.log_path = log_path;
         next.inherit_history(&mut engine);
         *engine = next;
@@ -702,34 +671,17 @@ impl Session {
     fn settings(&self) {
         println!("主配置：{}", self.path.display());
         self.input_status();
-        if config::is_toml(&self.path) {
-            println!("用 edit 打开配置。");
-        } else {
-            println!(
-                "edit main    热键、日志、缓存与网络\nedit modes   翻译模式和提示词\nedit models  网关、模型与密钥"
-            );
-        }
+        println!("edit / edit main / edit modes / edit models 均打开此 TOML 配置。");
         println!("保存文件后输入 reload 生效。");
     }
 
     fn edit(&self, file: Edit) -> Result<()> {
         let path = match file {
-            Edit::Main => self.path.clone(),
+            Edit::Main | Edit::Modes | Edit::Models => self.path.clone(),
             Edit::Inputs => {
                 let path = self.path.with_file_name("input_boxes.toml");
                 desktop::ensure_input_file(&path)?;
                 path
-            }
-            Edit::Modes | Edit::Models => {
-                ensure!(
-                    !config::is_toml(&self.path),
-                    "请用 edit 打开 TOML 主配置，或 edit inputs 打开输入框规则。"
-                );
-                config::base_dir(&self.path).join(match file {
-                    Edit::Modes => "mode_config.yaml",
-                    Edit::Models => "models.yaml",
-                    Edit::Main | Edit::Inputs => unreachable!(),
-                })
             }
         };
         std::process::Command::new("notepad.exe")
@@ -768,15 +720,15 @@ fn help() {
     println!(
         "
 切换与查看
-  编号 + 回车          切换翻译模式
-  direction on/off     开关特殊语言对方向判定
+  编号 + 回车          切换并保存翻译模式
+  direction on/off     开关并保存特殊语言对方向判定
   回车 / menu / modes  返回模式菜单
   s / status           查看当前模式、模型和回填规则
   q / quit             退出程序
 
 配置与诊断
-  e / edit                     打开主配置
-  edit modes / edit models     编辑模式与提示词 / 编辑模型与密钥
+  e / edit / edit main          打开当前 config.toml
+  edit modes / edit models     同样打开当前 config.toml
   edit inputs / reload inputs  编辑 / 重载输入框规则
   r / reload                   重载全部配置
   settings                     查看配置文件位置
@@ -932,12 +884,15 @@ mod tests {
         use crate::diagnostics::tests::{assert_closed, request, service};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
+        config::init(&path)?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut provider = service(
+            format!("http://{}", listener.local_addr()?),
+            "concurrent-diagnostic",
+        );
+        provider.api_key = Some("local-test-key".into());
         let config = Config {
-            providers: vec![service(
-                format!("http://{}", listener.local_addr()?),
-                "concurrent-diagnostic",
-            )],
+            providers: vec![provider],
             ..Config::default()
         };
         let engine = Engine::new(config, dir.path())?;
@@ -965,9 +920,9 @@ mod tests {
     #[test]
     fn switching_modes_does_not_wait_for_a_busy_translation_engine() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("config.yaml");
+        let path = dir.path().join("config.toml");
         config::init(&path)?;
-        let engine = Engine::new(Config::load(&path)?, dir.path())?;
+        let engine = Engine::new(Config::default(), dir.path())?;
         let mut session = Session::new(engine, path.clone())?;
         let busy = session.engine.clone();
         let (locked, ready) = std::sync::mpsc::channel();
@@ -997,9 +952,105 @@ mod tests {
     }
 
     #[test]
+    fn mode_and_direction_changes_preserve_runtime_state_when_saving_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        config::init(&path)?;
+        let mut session = Session::new(Engine::new(Config::default(), dir.path())?, path.clone())?;
+        session.execute(&mut "8".to_owned())?;
+        session.execute(&mut "direction on".to_owned())?;
+        let saved = Config::load(&path)?;
+        assert_eq!(saved.mode, 8);
+        assert!(saved.direction_detection);
+
+        let invalid = "mode = [";
+        std::fs::write(&path, invalid)?;
+        assert!(session.execute(&mut "9".to_owned()).is_err());
+        assert!(session.execute(&mut "direction off".to_owned()).is_err());
+        assert_eq!(session.mode.load(Ordering::Acquire), 8);
+        assert!(session.direction_detection);
+        assert!(session.engine.lock().unwrap().config.direction_detection);
+        assert_eq!(std::fs::read_to_string(&path)?, invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn reload_uses_saved_toml_and_preserves_engine_and_hotkeys_on_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let initial = r#"
+mode = 1
+direction_detection = false
+
+[hotkey]
+taps = 3
+
+[storage]
+disk_entries = 0
+
+[[providers]]
+name = "reload-test"
+protocol = "openai"
+model = "unused"
+api_key = "local-test-key"
+base_url = "http://127.0.0.1:1"
+"#;
+        std::fs::write(&path, initial)?;
+        let mut session = Session::new(
+            Engine::new(Config::load(&path)?, dir.path())?,
+            path.clone(),
+        )?;
+        session.execute(&mut "8".to_owned())?;
+        session.execute(&mut "direction on".to_owned())?;
+        session.reload()?;
+        assert_eq!(session.mode.load(Ordering::Acquire), 8);
+        assert!(session.direction_detection);
+        assert_eq!(session.engine.lock().unwrap().config.mode, 8);
+        assert!(session.engine.lock().unwrap().config.direction_detection);
+
+        let edited = initial
+            .replace("mode = 1", "mode = 9")
+            .replace("taps = 3", "taps = 4");
+        std::fs::write(&path, &edited)?;
+        session.reload()?;
+        assert_eq!(session.mode.load(Ordering::Acquire), 9);
+        assert!(!session.direction_detection);
+        assert_eq!(session.hotkey.read().unwrap().hotkey.taps, 4);
+
+        let diagnostics = session.diagnostics.clone();
+        let replacement = initial
+            .replace("mode = 1", "mode = 2")
+            .replace("direction_detection = false", "direction_detection = true")
+            .replace("taps = 3", "taps = 5");
+        for (config, inputs) in [
+            ("mode = [", ""),
+            (replacement.as_str(), "auto_detect = invalid"),
+            (
+                replacement.split("[[providers]]").next().unwrap(),
+                "auto_detect = true",
+            ),
+        ] {
+            std::fs::write(&path, config)?;
+            std::fs::write(dir.path().join("input_boxes.toml"), inputs)?;
+            assert!(session.reload().is_err());
+            let engine = session.engine.lock().unwrap();
+            assert_eq!(engine.config.mode, 9);
+            assert!(!engine.config.direction_detection);
+            assert_eq!(session.mode.load(Ordering::Acquire), 9);
+            assert!(!session.direction_detection);
+            let settings = session.hotkey.read().unwrap();
+            assert_eq!(settings.hotkey.taps, 4);
+            assert!(!settings.auto_detect());
+            assert!(Arc::ptr_eq(&session.diagnostics, &diagnostics));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deletion_needs_a_fresh_confirmation_and_cancel_preserves_data() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
+        config::init(&path)?;
         let mut engine = Engine::new(Config::default(), dir.path())?;
         let key = [42; 32];
         engine.store.put(key, "保留此译文", None)?;

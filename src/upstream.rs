@@ -1,27 +1,85 @@
 //! Compatibility with BaiLanYu9587/Translate's GPL-3.0 YAML configuration.
 use crate::{
     api::{Protocol, ProviderConfig},
-    config::{Config, Mode},
+    config::{self, Config, Mode, Storage},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_yaml::{Mapping, Value};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_yaml::Value;
+#[cfg(test)]
+use std::{
+    fs::OpenOptions,
+    io::{ErrorKind, Write},
+};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use whatlang::Lang;
 
-const MAIN: &str = include_str!("upstream_defaults/config.yaml");
-const MODES: &str = include_str!("upstream_defaults/mode_config.yaml");
-static DEFAULT_MODES: std::sync::LazyLock<Value> =
-    std::sync::LazyLock::new(|| yaml(MODES).expect("内置模式配置必须是有效的 YAML"));
-const MODELS: &str = include_str!("upstream_defaults/models.yaml");
+#[derive(Deserialize)]
+struct Defaults {
+    main: Value,
+    modes: Value,
+    models: Value,
+}
 
-#[derive(Clone, Debug, Deserialize)]
+static DEFAULTS: std::sync::LazyLock<Defaults> = std::sync::LazyLock::new(|| {
+    let mut defaults: Defaults = toml::from_str(include_str!("upstream_defaults.toml"))
+        .expect("内置默认配置必须是有效的 TOML");
+    let modes = defaults.modes["translation_modes"]
+        .as_mapping_mut()
+        .expect("内置翻译模式必须是映射");
+    let mut numbered: Vec<_> = std::mem::take(modes)
+        .into_iter()
+        .map(|(id, mode)| {
+            let id: u16 = id
+                .as_str()
+                .and_then(|key| key.parse().ok())
+                .expect("内置翻译模式编号无效");
+            (id, mode)
+        })
+        .collect();
+    numbered.sort_unstable_by_key(|(id, _)| *id);
+    modes.extend(numbered.into_iter().map(|(id, mode)| (Value::Number(id.into()), mode)));
+    // TOML tables sort by name; the original particle sequence also affects prompts.
+    for groups in defaults.modes["tone_particles"]
+        .as_mapping_mut()
+        .expect("内置语气词必须是映射")
+        .values_mut()
+    {
+        let groups = groups.as_mapping_mut().expect("内置语气词分类必须是映射");
+        let mut unordered = std::mem::take(groups);
+        for category in ["joy", "anger", "sadness", "surprise", "neutral"] {
+            let words = unordered.remove(category).expect("内置语气词缺少分类");
+            groups.insert(Value::String(category.into()), words);
+        }
+        groups.extend(unordered);
+    }
+    // The array preserves the default model fallback order.
+    let Value::Sequence(providers) = std::mem::take(&mut defaults.models) else {
+        panic!("内置模型提供商必须是列表");
+    };
+    defaults.models = Value::Mapping(
+        providers
+            .into_iter()
+            .map(|mut provider| {
+                let name = provider
+                    .as_mapping_mut()
+                    .and_then(|fields| fields.remove("name"))
+                    .expect("内置模型提供商缺少名称");
+                (name, provider)
+            })
+            .collect(),
+    );
+    defaults
+});
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct Retry {
     pub attempts: usize,
     pub min_delay: f64,
@@ -29,7 +87,19 @@ pub(crate) struct Retry {
     pub backoff_factor: f64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            attempts: 1,
+            min_delay: 1.0,
+            max_delay: 10.0,
+            backoff_factor: 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct Options {
     pub connect_timeout: f64,
     pub min_request_interval: f64,
@@ -40,7 +110,9 @@ pub(crate) struct Options {
     pub network_timeout: f64,
     pub retry: Retry,
     pub cache_path: PathBuf,
+    #[serde(skip)]
     pub cleanup_hours: u64,
+    #[serde(skip)]
     pub context_days: u64,
     pub cache_days: u64,
     pub store_enabled: bool,
@@ -50,18 +122,71 @@ pub(crate) struct Options {
     pub file_root: PathBuf,
 }
 
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            connect_timeout: 3.0,
+            min_request_interval: 1.0,
+            health_timeout: 10.0,
+            health_prompt: "Hello, API check".into(),
+            network_hosts: ["8.8.8.8", "1.1.1.1", "9.9.9.9"].map(str::to_owned).into(),
+            network_port: 53,
+            network_timeout: 0.5,
+            retry: Retry::default(),
+            cache_path: "data/translation_cache.db".into(),
+            cleanup_hours: 1,
+            context_days: 0,
+            cache_days: 0,
+            store_enabled: true,
+            cache_auto_save: true,
+            cache_write_delay: 0.8,
+            cache_batch_size: 300,
+            file_root: ".".into(),
+        }
+    }
+}
+
+impl Options {
+    pub(crate) fn bind_paths(&mut self, directory: &Path, storage: &Storage) -> Result<()> {
+        ensure!(
+            [self.connect_timeout, self.health_timeout, self.network_timeout]
+                .into_iter()
+                .all(|value| value > 0.0 && Duration::try_from_secs_f64(value).is_ok())
+                && [self.min_request_interval, self.retry.min_delay, self.retry.max_delay]
+                    .into_iter()
+                    .all(|value| Duration::try_from_secs_f64(value).is_ok())
+                && (0.0..=86_400.0).contains(&self.cache_write_delay),
+            "runtime 中的超时、重试间隔或缓存写入延迟无效"
+        );
+        ensure!(
+            (1..=10).contains(&self.retry.attempts)
+                && self.retry.min_delay <= self.retry.max_delay
+                && self.retry.backoff_factor.is_finite()
+                && self.retry.backoff_factor > 0.0
+                && (1..=10_000).contains(&self.cache_batch_size),
+            "runtime 中的重试或缓存批次设置无效"
+        );
+        self.file_root = directory.join(&self.file_root);
+        self.cache_path = self.file_root.join(&self.cache_path);
+        self.context_days = storage.context_expire_days;
+        self.cleanup_hours = storage.cleanup_interval_hours;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn init(path: &Path) -> Result<bool> {
     let directory = parent(path);
     fs::create_dir_all(directory).context("创建 YAML 配置目录失败")?;
     let mut created = false;
-    for (file, text) in [
-        (path.to_path_buf(), MAIN),
-        (directory.join("mode_config.yaml"), MODES),
-        (directory.join("models.yaml"), MODELS),
+    for (file, value) in [
+        (path.to_path_buf(), &DEFAULTS.main),
+        (directory.join("mode_config.yaml"), &DEFAULTS.modes),
+        (directory.join("models.yaml"), &DEFAULTS.models),
     ] {
         match OpenOptions::new().write(true).create_new(true).open(file) {
             Ok(mut file) => {
-                file.write_all(text.as_bytes())
+                file.write_all(serde_yaml::to_string(value)?.as_bytes())
                     .context("写入默认 YAML 配置失败")?;
                 created = true;
             }
@@ -138,14 +263,13 @@ fn milliseconds(value: &Value, key: &str) -> Result<u64> {
 }
 
 pub(crate) fn load(path: &Path) -> Result<Config> {
-    init(path)?;
-    let mut main = read_yaml(path).context("主配置加载失败")?;
+    let mut main = read_yaml(path).context("读取旧 YAML 主配置失败")?;
     let mut modes =
         read_yaml(&parent(path).join("mode_config.yaml")).context("模式配置加载失败")?;
     let models = read_yaml(&parent(path).join("models.yaml")).context("模型配置加载失败")?;
     app_log!(trace, "主配置、模式配置和模型配置已解析，开始合并缺省项。");
-    defaults(&mut main, &yaml(MAIN)?);
-    defaults(&mut modes, &DEFAULT_MODES);
+    defaults(&mut main, &DEFAULTS.main);
+    defaults(&mut modes, &DEFAULTS.modes);
     normalize(path, &main, &modes, &models)
 }
 
@@ -162,7 +286,9 @@ fn normalize(path: &Path, main: &Value, modes: &Value, models: &Value) -> Result
     config.hotkey.interval_ms = milliseconds(keyboard, "space_trigger_timeout")?;
     config.hotkey.cooldown_ms = milliseconds(keyboard, "space_trigger_cooldown")?;
     config.hotkey.mouse_top_exclusion_px = field(keyboard, "mouse_top_exclusion_zone")?;
-    config.hotkey.auto_replace_apps = field(keyboard, "auto_replace_apps")?;
+    if keyboard.get("auto_replace_apps").is_some() {
+        config.hotkey.auto_replace_apps = field(keyboard, "auto_replace_apps")?;
+    }
     config.hotkey.show_progress = field(main, "show_gui_progress")?;
     let progress = &main["gui_progress"];
     let width = field::<i32>(progress, "window_width")?;
@@ -222,10 +348,9 @@ fn normalize(path: &Path, main: &Value, modes: &Value, models: &Value) -> Result
     }
     config.prompt.tone_particles = parse_particles(modes)?;
     config.providers = parse_models(models)?;
-    let debug: bool = field(main, "debug_mode")?;
     let logging = &main["logging"];
     let level = if logging["level"].is_null() {
-        if debug {
+        if main.get("debug_mode").is_some() && field::<bool>(main, "debug_mode")? {
             log::LevelFilter::Debug
         } else {
             log::LevelFilter::Info
@@ -249,6 +374,23 @@ fn normalize(path: &Path, main: &Value, modes: &Value, models: &Value) -> Result
         cleanup_interval: number(&main["logging"], "cleanup_interval", true)?,
     };
     config.quality = crate::quality::Settings::from_yaml(main, modes)?;
+    let mut quality = toml::Table::new();
+    for (document, keys) in [
+        (main, &[
+            "short_text_threshold", "lang_detection_threshold", "common_symbols",
+            "illegal_chars", "language_detection", "translation_quality",
+        ][..]),
+        (modes, &["language_features", "special_language_groups", "special_language_pairs"][..]),
+    ] {
+        for key in keys {
+            if let Some(value) = document.get(*key) {
+                let value = toml::Value::try_from(value)
+                    .map_err(|_| anyhow!("旧质量规则无法表示为 TOML：{key}"))?;
+                quality.insert((*key).into(), value);
+            }
+        }
+    }
+    config.quality_rules = Some(quality);
     let directory = parent(path);
     let root = if directory
         .file_name()
@@ -385,7 +527,7 @@ fn parse_modes(modes: &Value, defaults: &[Mode]) -> Result<Vec<Mode>> {
         )?;
         // Prompt-only fields and fallback language do not change the menu label.
         let name = optional_string(mode, "name")?.unwrap_or_else(|| {
-            if let Some(original) = DEFAULT_MODES["translation_modes"].get(Value::Number(id.into()))
+            if let Some(original) = DEFAULTS.modes["translation_modes"].get(Value::Number(id.into()))
                 && original["source_lang"] == mode["source_lang"]
                 && original["target_lang"] == mode["target_lang"]
                 && let Some(preset) = defaults
@@ -538,260 +680,41 @@ fn gemini_root(base: Option<&str>, version: Option<&str>) -> Result<String> {
     Ok(url.into())
 }
 
-#[cfg(windows)]
-pub(crate) fn save_mode(path: &Path, mode: u16) -> Result<()> {
-    use std::sync::LazyLock;
-    static MODE_LINE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?m)^(translation_mode[ \t]*:[ \t]*)[+-]?[0-9]+([ \t]*(?:#[^\r\n]*)?\r?)$",
-        )
-        .unwrap()
-    });
-    let original = fs::read_to_string(path).context("读取主配置失败，未保存模式")?;
-    // Preserve comments and unrelated settings in the standard upstream layout.
-    let changed = if MODE_LINE.is_match(&original) {
-        MODE_LINE
-            .replace(&original, |captures: &regex::Captures<'_>| {
-                format!("{}{mode}{}", &captures[1], &captures[2])
-            })
-            .into_owned()
-    } else {
-        let mut document = yaml(&original)?;
-        set(&mut document, "translation_mode", mode)?;
-        serde_yaml::to_string(&document).map_err(|_| anyhow!("无法序列化主配置"))?
-    };
-    if changed == original {
-        return Ok(());
-    }
-    let mut scratch = tempfile::NamedTempFile::new_in(parent(path))?;
-    scratch.write_all(changed.as_bytes())?;
-    scratch
-        .persist(path)
-        .context("保存翻译模式失败，未替换原配置")?;
-    app_log!(debug, "已保存翻译模式 {mode}。");
-    Ok(())
+pub(crate) fn current_defaults() -> Result<Config> {
+    normalize(
+        Path::new("config/config.toml"),
+        &DEFAULTS.main,
+        &DEFAULTS.modes,
+        &DEFAULTS.models,
+    )
 }
 
-#[cfg(windows)]
-pub(crate) fn save_direction_detection(path: &Path, enabled: bool) -> Result<()> {
-    use std::sync::LazyLock;
-    static DIRECTION_LINE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?m)^(direction_detection[ \t]*:[ \t]*)(?:true|false)([ \t]*(?:#[^\r\n]*)?\r?)$",
-        )
-        .unwrap()
-    });
-    let original = fs::read_to_string(path).context("读取主配置失败，未保存方向判定")?;
-    let value = if enabled { "true" } else { "false" };
-    let changed = if DIRECTION_LINE.is_match(&original) {
-        DIRECTION_LINE
-            .replace(&original, |captures: &regex::Captures<'_>| {
-                format!("{}{value}{}", &captures[1], &captures[2])
-            })
-            .into_owned()
-    } else {
-        let mut document = yaml(&original)?;
-        set(&mut document, "direction_detection", enabled)?;
-        serde_yaml::to_string(&document).map_err(|_| anyhow!("无法序列化主配置"))?
-    };
-    if changed == original {
-        return Ok(());
-    }
-    let mut scratch = tempfile::NamedTempFile::new_in(parent(path))?;
-    scratch.write_all(changed.as_bytes())?;
-    scratch
-        .persist(path)
-        .context("保存方向判定失败，未替换原配置")?;
-    app_log!(
-        debug,
-        "已保存特殊语言对方向判定：{}。",
-        if enabled { "开启" } else { "关闭" }
-    );
-    Ok(())
-}
-fn set<T: serde::Serialize>(value: &mut Value, key: &str, field: T) -> Result<()> {
-    value[key] = serde_yaml::to_value(field).map_err(|_| anyhow!("转换迁移配置失败"))?;
-    Ok(())
-}
-
-fn migration_values(legacy: &Config) -> Result<[Value; 3]> {
-    let mut main = yaml(MAIN)?;
-    set(&mut main, "translation_mode", legacy.mode)?;
-    set(&mut main, "max_text_length", legacy.max_text_chars)?;
-    set(&mut main, "direction_detection", legacy.direction_detection)?;
-    set(&mut main["timeout"], "total", legacy.timeout_seconds)?;
-    set(&mut main, "context_max_count", legacy.storage.context_pairs)?;
-    set(
-        &mut main,
-        "context_max_bytes",
-        legacy.storage.context_max_bytes,
-    )?;
-    set(
-        &mut main,
-        "chat_context_cleanup_days",
-        legacy.storage.context_expire_days,
-    )?;
-    set(
-        &mut main,
-        "cache_cleanup_interval_hours",
-        legacy.storage.cleanup_interval_hours,
-    )?;
-    // TOML translation caches have no expiry; do not inherit YAML's context TTL.
-    set(&mut main, "cache_expire_days", 0)?;
-    set(
-        &mut main,
-        "cache_max_entries",
-        legacy.storage.memory_entries,
-    )?;
-    // Separate limits were not present upstream; preserve both legacy capacities.
-    set(
-        &mut main,
-        "disk_cache_max_entries",
-        legacy.storage.disk_entries,
-    )?;
-    set(&mut main, "persist_context", legacy.storage.persist_context)?;
-    set(&mut main, "show_gui_progress", legacy.hotkey.show_progress)?;
-    set(
-        &mut main["keyboard_listener"],
-        "space_trigger_count",
-        legacy.hotkey.taps,
-    )?;
-    set(
-        &mut main["keyboard_listener"],
-        "space_trigger_timeout",
-        legacy.hotkey.interval_ms as f64 / 1000.0,
-    )?;
-    set(
-        &mut main["keyboard_listener"],
-        "space_trigger_cooldown",
-        legacy.hotkey.cooldown_ms as f64 / 1000.0,
-    )?;
-    set(
-        &mut main["keyboard_listener"],
-        "mouse_top_exclusion_zone",
-        legacy.hotkey.mouse_top_exclusion_px,
-    )?;
-    set(
-        &mut main["keyboard_listener"],
-        "auto_replace_apps",
-        &legacy.hotkey.auto_replace_apps,
-    )?;
-    if let Some(proxy) = &legacy.proxy {
-        set(&mut main["proxy"], "enabled", true)?;
-        set(&mut main["proxy"], "url", proxy)?;
-    }
-    let mut modes = yaml(MODES)?;
-    set(
-        &mut modes,
-        "prompt_template",
-        legacy.prompt.template.as_ref(),
-    )?;
-    let mut particles = Mapping::new();
-    for (language, words) in &legacy.prompt.tone_particles {
-        let mut categories = Value::Mapping(Mapping::new());
-        set(&mut categories, "custom", words)?;
-        particles.insert(Value::String(language.clone()), categories);
-    }
-    modes["tone_particles"] = Value::Mapping(particles);
-    let mut translated_modes = Mapping::new();
-    for mode in &legacy.modes {
-        let mut translated = Value::Mapping(Mapping::new());
-        set(&mut translated, "name", &mode.name)?;
-        set(&mut translated, "source_lang", mode.source.code())?;
-        set(&mut translated, "target_lang", mode.target.code())?;
-        set(&mut translated, "default_lang", mode.fallback.code())?;
-        set(&mut translated, "style", &mode.style)?;
-        for (key, name) in [
-            ("source_lang_en", &mode.source_name),
-            ("target_lang_en", &mode.target_name),
-            ("default_lang_en", &mode.fallback_name),
-        ] {
-            if let Some(name) = name {
-                set(&mut translated, key, name)?;
-            }
-        }
-        translated_modes.insert(Value::Number(mode.id.into()), translated);
-    }
-    modes["translation_modes"] = Value::Mapping(translated_modes);
-    let mut models = Mapping::new();
-    for (index, provider) in legacy.providers.iter().enumerate() {
-        crate::config::validate_provider_name(&provider.name)?;
-        let mut translated = Value::Mapping(Mapping::new());
-        set(
-            &mut translated,
-            "api_mode",
-            match provider.protocol {
-                Protocol::OpenAi => "openai",
-                Protocol::Anthropic => "anthropic",
-                Protocol::Gemini => "gemini",
-            },
-        )?;
-        set(
-            &mut translated,
-            "credential_name",
-            provider
-                .credential_name
-                .as_deref()
-                .unwrap_or(&provider.name),
-        )?;
-        if let Some(key) = &provider.api_key {
-            set(&mut translated, "api_key", key)?;
-        }
-        if let Some(key_env) = &provider.key_env {
-            set(&mut translated, "key_env", key_env)?;
-        }
-        if let Some(base) = &provider.base_url {
-            set(&mut translated, "api_base", base)?;
-        }
-        let mut model = Value::Mapping(Mapping::new());
-        set(&mut model, "name", &provider.name)?;
-        set(&mut model, "model_id", &provider.model)?;
-        set(&mut model, "params", &provider.params)?;
-        translated["models"] = Value::Sequence(vec![model]);
-        models.insert(
-            Value::String(format!("migrated_{}_provider", index + 1)),
-            translated,
-        );
-    }
-    Ok([main, modes, Value::Mapping(models)])
-}
-
-pub(crate) fn migrate(path: &Path, legacy: &Config) -> Result<()> {
-    let paths = [
-        path.to_path_buf(),
-        parent(path).join("mode_config.yaml"),
-        parent(path).join("models.yaml"),
-    ];
+pub(crate) fn migrate(source: &Path, destination: &Path) -> Result<()> {
     ensure!(
-        paths.iter().all(|path| !path.exists()),
-        "迁移目标配置文件已存在，拒绝覆盖"
+        source.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("yaml") || extension.eq_ignore_ascii_case("yml")
+        }),
+        "迁移源须为原主配置 .yaml 或 .yml"
     );
-    let documents = migration_values(legacy)?
-        .map(|value| serde_yaml::to_string(&value).map_err(|_| anyhow!("序列化迁移配置失败")));
-    let [main, modes, models] = documents;
-    let documents = [main?, modes?, models?];
-    fs::create_dir_all(parent(path)).context("创建迁移配置目录失败")?;
-    let mut created = Vec::new();
-    let result = (|| -> Result<()> {
-        for (path, text) in paths.iter().zip(documents) {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .context("创建迁移配置失败；不会覆盖现有文件")?;
-            created.push(path.clone());
-            file.write_all(text.as_bytes())
-                .context("写入迁移配置失败")?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        for path in created {
-            let _ = fs::remove_file(path);
-        }
-        return Err(error);
-    }
+    let config = load(&std::path::absolute(source)?)?;
+    ensure!(
+        config.providers.iter().all(|provider| provider.params.values().all(toml_value_supported)),
+        "旧模型参数包含 JSON null，无法无损转换为 TOML"
+    );
+    ensure!(
+        config::create(destination, &config)?,
+        "迁移目标已存在，拒绝覆盖"
+    );
     Ok(())
+}
+
+fn toml_value_supported(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(values) => values.iter().all(toml_value_supported),
+        serde_json::Value::Object(values) => values.values().all(toml_value_supported),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -802,9 +725,9 @@ mod tests {
     fn defaults_preserve_order_params_paths_and_context() {
         let config = normalize(
             Path::new("root/config/config.yaml"),
-            &yaml(MAIN).unwrap(),
-            &yaml(MODES).unwrap(),
-            &yaml(MODELS).unwrap(),
+            &DEFAULTS.main,
+            &DEFAULTS.modes,
+            &DEFAULTS.models,
         )
         .unwrap();
         assert_eq!(config.modes.len(), 15);
@@ -847,28 +770,28 @@ mod tests {
 
     #[test]
     fn optional_cache_limits_preserve_old_files_and_independent_expiry() -> Result<()> {
-        let mut main = yaml(MAIN)?;
+        let mut main = DEFAULTS.main.clone();
         main.as_mapping_mut()
             .unwrap()
             .remove("disk_cache_max_entries");
         main.as_mapping_mut().unwrap().remove("cache_expire_days");
         main["cache_max_entries"] = serde_yaml::to_value(17)?;
         main["chat_context_cleanup_days"] = serde_yaml::to_value(9)?;
-        defaults(&mut main, &yaml(MAIN)?);
-        let modes = yaml(MODES)?;
-        let models = yaml(MODELS)?;
-        let config = normalize(Path::new("config.yaml"), &main, &modes, &models)?;
+        defaults(&mut main, &DEFAULTS.main);
+        let modes = &DEFAULTS.modes;
+        let models = &DEFAULTS.models;
+        let config = normalize(Path::new("config.yaml"), &main, modes, models)?;
         assert_eq!(config.storage.disk_entries, 17);
         assert_eq!(config.upstream.unwrap().cache_days, 9);
         main["cache_expire_days"] = serde_yaml::to_value(0)?;
-        let options = normalize(Path::new("config.yaml"), &main, &modes, &models)?
+        let options = normalize(Path::new("config.yaml"), &main, modes, models)?
             .upstream
             .unwrap();
         assert_eq!(options.cache_days, 0);
         assert_eq!(options.context_days, 9);
         main["cache_expire_days"] = serde_yaml::to_value(30)?;
         assert_eq!(
-            normalize(Path::new("config.yaml"), &main, &modes, &models)?
+            normalize(Path::new("config.yaml"), &main, modes, models)?
                 .upstream
                 .unwrap()
                 .cache_days,
@@ -879,8 +802,8 @@ mod tests {
 
     #[test]
     fn legacy_batching_values_are_safe_even_if_cache_is_disabled() -> Result<()> {
-        let modes = yaml(MODES)?;
-        let models = yaml(MODELS)?;
+        let modes = &DEFAULTS.modes;
+        let models = &DEFAULTS.models;
         for (key, invalid) in [
             ("cache_batch_size", "null"),
             ("cache_batch_size", "-1"),
@@ -891,19 +814,19 @@ mod tests {
             ("cache_write_delay", ".nan"),
             ("cache_write_delay", "86401"),
         ] {
-            let mut main = yaml(MAIN)?;
+            let mut main = DEFAULTS.main.clone();
             main[key] = serde_yaml::from_str(invalid)?;
-            let config = normalize(Path::new("config.yaml"), &main, &modes, &models)?;
+            let config = normalize(Path::new("config.yaml"), &main, modes, models)?;
             assert_eq!(config.warnings.len(), 1);
             assert!(config.warnings[0].contains(key));
             let options = config.upstream.unwrap();
             assert_eq!(options.cache_batch_size, 300);
             assert_eq!(options.cache_write_delay, 0.8);
         }
-        let mut main = yaml(MAIN)?;
+        let mut main = DEFAULTS.main.clone();
         main["cache_write_delay"] = serde_yaml::to_value(0)?;
         main["cache_batch_size"] = serde_yaml::to_value(0)?;
-        let options = normalize(Path::new("config.yaml"), &main, &modes, &models)?
+        let options = normalize(Path::new("config.yaml"), &main, modes, models)?
             .upstream
             .unwrap();
         assert_eq!(
@@ -914,19 +837,19 @@ mod tests {
             let mut disabled = main.clone();
             disabled[key] = Value::Bool(false);
             disabled["cache_write_delay"] = Value::Null;
-            let options = normalize(Path::new("config.yaml"), &disabled, &modes, &models)?
+            let options = normalize(Path::new("config.yaml"), &disabled, modes, models)?
                 .upstream
                 .unwrap();
             assert!(!options.store_enabled || !options.cache_auto_save);
         }
         main["cache_expire_days"] = serde_yaml::to_value(-1)?;
-        assert!(normalize(Path::new("config.yaml"), &main, &modes, &models).is_err());
+        assert!(normalize(Path::new("config.yaml"), &main, modes, models).is_err());
         Ok(())
     }
 
     #[test]
     fn prompt_only_changes_keep_the_short_name_but_style_changes_do_not() -> Result<()> {
-        let mut modes = yaml(MODES)?;
+        let mut modes = DEFAULTS.modes.clone();
         let defaults = Config::default().modes;
         let id = Value::Number(9.into());
         let mode = &mut modes["translation_modes"][&id];
@@ -950,7 +873,7 @@ mod tests {
 
     #[test]
     fn unnamed_regional_modes_keep_their_labels_even_with_builtin_codes_and_style() -> Result<()> {
-        let mut modes = yaml(MODES)?;
+        let mut modes = DEFAULTS.modes.clone();
         let entries = modes["translation_modes"].as_mapping_mut().unwrap();
         let original = entries[Value::Number(1.into())].clone();
         for (id, source, target) in [(1, "简体中文", "美式英语"), (42, "繁體中文", "英式英语")]
@@ -980,7 +903,7 @@ mod tests {
         );
         assert_eq!(providers[0].params["seed"], serde_json::json!(23));
         assert_eq!(providers[1].name, "local_provider.2");
-        let mut modes = yaml(MODES).unwrap();
+        let mut modes = DEFAULTS.modes.clone();
         modes["translation_modes"]
             .as_mapping_mut()
             .unwrap()
@@ -1015,89 +938,48 @@ mod tests {
     }
 
     #[test]
-    fn migration_preserves_legacy_credentials_prompt_modes_and_limits() {
-        let mut legacy = Config::default();
-        legacy.providers = parse_models(&yaml("custom_provider:\n  api_mode: openai\n  api_key: local\n  api_base: http://127.0.0.1:1234/v1\n  models:\n    - model_id: custom-model\n      params: {seed: 42}\n").unwrap()).unwrap();
-        legacy.providers[0].name = "old-name".into();
-        legacy.providers[0].credential_name = None;
-        legacy.providers[0].key_env = Some("LOCAL_API_KEY".into());
-        legacy.prompt.template = Cow::Borrowed("custom {text}");
-        legacy
-            .prompt
-            .tone_particles
-            .insert("zh".into(), vec!["哇".into(), "呀".into()]);
-        legacy.storage.memory_entries = 17;
-        legacy.storage.disk_entries = 43;
-        legacy.storage.persist_context = false;
-        legacy.hotkey.auto_replace_apps = vec![std::env::temp_dir().join("TrustedEditor.exe")];
-        let [main, modes, models] = migration_values(&legacy).unwrap();
-        let migrated =
-            normalize(Path::new("root/config/config.yaml"), &main, &modes, &models).unwrap();
-        assert_eq!(migrated.providers[0].name, "old-name");
-        assert_eq!(
-            migrated.providers[0].credential_name.as_deref(),
-            Some("old-name")
-        );
-        assert_eq!(migrated.providers[0].api_key.as_deref(), Some("local"));
-        assert_eq!(
-            migrated.providers[0].key_env.as_deref(),
-            Some("LOCAL_API_KEY")
-        );
-        assert_eq!(migrated.providers[0].params["seed"], serde_json::json!(42));
-        assert_eq!(migrated.providers[0].model, "custom-model");
-        assert_eq!(
-            migrated.providers[0].base_url.as_deref(),
-            Some("http://127.0.0.1:1234/v1")
-        );
-        assert_eq!(migrated.prompt.template, legacy.prompt.template);
-        assert_eq!(migrated.prompt.tone_particles, legacy.prompt.tone_particles);
-        assert_eq!(migrated.modes[2].style, legacy.modes[2].style);
-        assert_eq!(migrated.storage.memory_entries, 17);
-        assert_eq!(migrated.storage.disk_entries, 43);
-        assert!(!migrated.storage.persist_context);
-        assert_eq!(
-            migrated.hotkey.auto_replace_apps,
-            legacy.hotkey.auto_replace_apps
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn mode_write_retains_user_settings_and_comments() -> Result<()> {
+    fn migration_preserves_credentials_prompt_modes_and_limits() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let path = root.path().join("config.yaml");
-        let initial = "translation_mode: 1 # next launch\r\nmax_text_length: 270\r\n";
-        fs::write(&path, initial)?;
-        save_mode(&path, 9)?;
-        assert_eq!(
-            fs::read_to_string(&path)?,
-            initial.replacen("mode: 1", "mode: 9", 1)
-        );
-        assert_eq!(Config::load(&path)?.mode, 9);
+        let source = root.path().join("config/config.yaml");
+        let destination = root.path().join("config/config.toml");
+        init(&source)?;
+        fs::write(&source, "translation_mode: 9\ncache_max_entries: 17\ndisk_cache_max_entries: 43\npersist_context: false\n")?;
+        let models_path = source.with_file_name("models.yaml");
+        let original_models = "custom_provider:\n  api_mode: openai\n  credential_name: shared\n  key_env: LOCAL_API_KEY\n  api_base: http://127.0.0.1:1234/v1\n  models:\n    - model_id: custom-model\n      params: {reasoning: {enabled: false}, seed: 42}\n";
+        fs::write(&models_path, original_models)?;
+
+        migrate(&source, &destination)?;
+        let original = fs::read(&destination)?;
+        let config = Config::load(&destination)?;
+        assert_eq!(config.mode, 9);
+        assert_eq!(config.modes.len(), 15);
+        assert!(config.prompt.template.contains("{dialogue_history}"));
+        assert_eq!(config.storage.memory_entries, 17);
+        assert_eq!(config.storage.disk_entries, 43);
+        assert!(!config.storage.persist_context);
+        assert_eq!(config.providers[0].credential_name.as_deref(), Some("shared"));
+        assert_eq!(config.providers[0].key_env.as_deref(), Some("LOCAL_API_KEY"));
+        assert_eq!(config.providers[0].base_url.as_deref(), Some("http://127.0.0.1:1234/v1"));
+        assert_eq!(config.providers[0].params["reasoning"]["enabled"], false);
+        assert_eq!(config.providers[0].params["seed"], 42);
+        assert_eq!(fs::read_to_string(&models_path)?, original_models);
+        assert!(migrate(&source, &destination).is_err());
+        assert_eq!(fs::read(&destination)?, original);
         Ok(())
     }
 
     #[test]
-    fn init_recovers_missing_siblings_and_migration_never_overwrites() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("config/config.yaml");
-        assert!(init(&path).unwrap());
-        fs::write(&path, "user-owned configuration").unwrap();
-        fs::remove_file(parent(&path).join("models.yaml")).unwrap();
-        assert!(init(&path).unwrap());
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "user-owned configuration"
-        );
-        assert_eq!(
-            fs::read_to_string(parent(&path).join("models.yaml")).unwrap(),
-            MODELS
-        );
-        assert!(!init(&path).unwrap());
-        assert!(migrate(&path, &Config::default()).is_err());
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "user-owned configuration"
-        );
+    fn migration_rejects_values_toml_cannot_represent_without_touching_source() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("config.yaml");
+        let destination = root.path().join("config.toml");
+        init(&source)?;
+        let models = source.with_file_name("models.yaml");
+        let original = "custom_provider:\n  api_mode: openai\n  models:\n    - model_id: custom-model\n      params: {nested: {field: null}}\n";
+        fs::write(&models, original)?;
+        assert!(migrate(&source, &destination).is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read_to_string(&models)?, original);
+        Ok(())
     }
 }

@@ -101,31 +101,21 @@ impl Default for Quality {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 struct ScoreThresholds {
-    poor: f64,
     average: f64,
-    good: f64,
 }
 impl Default for ScoreThresholds {
     fn default() -> Self {
-        Self {
-            poor: 0.65,
-            average: 0.85,
-            good: 1.0,
-        }
+        Self { average: 0.85 }
     }
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 struct IssueThresholds {
-    poor: usize,
     average: usize,
 }
 impl Default for IssueThresholds {
     fn default() -> Self {
-        Self {
-            poor: 3,
-            average: 1,
-        }
+        Self { average: 1 }
     }
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -714,10 +704,7 @@ impl Settings {
                 q.quality_issue_count_thresholds.average,
             )
         } else {
-            (
-                q.quality_score_thresholds.poor,
-                q.quality_issue_count_thresholds.poor,
-            )
+            (0.65, 3)
         };
         app_log!(
             debug,
@@ -915,9 +902,7 @@ impl Policy {
                 q.word_repetition_ratio_threshold,
                 q.source_char_ratio_threshold,
                 q.non_target_char_ratio_threshold,
-                q.quality_score_thresholds.poor,
                 q.quality_score_thresholds.average,
-                q.quality_score_thresholds.good,
                 q.penalties.invalid_tags,
                 q.penalties.length_mismatch,
                 q.penalties.repetition,
@@ -943,12 +928,8 @@ impl Policy {
             "n-gram 大小和重复次数必须是有效正整数"
         );
         ensure!(
-            q.quality_score_thresholds.poor <= q.quality_score_thresholds.average
-                && q.quality_score_thresholds.average <= q.quality_score_thresholds.good
-                && q.quality_issue_count_thresholds.average > 0
-                && q.quality_issue_count_thresholds.poor
-                    >= q.quality_issue_count_thresholds.average,
-            "质量分数或问题数量阈值顺序无效"
+            q.quality_issue_count_thresholds.average > 0,
+            "质量问题数量阈值必须大于 0"
         );
         for pair in self.pairs.values() {
             ensure!(

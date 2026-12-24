@@ -32,7 +32,7 @@ use std::{
     about = "连按空格翻译剪贴板；按输入框规则回填原选区、空框或唯一匹配的原文"
 )]
 struct Args {
-    /// 主配置路径（默认 config/config.yaml）
+    /// 主配置路径（默认 config.toml）
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -45,7 +45,7 @@ enum Command {
     Run,
     /// 生成配置，不覆盖已有文件
     Init,
-    /// 将既有 Rust 版 TOML 迁移至原版 YAML，不覆盖任何文件
+    /// 将旧 YAML 主配置及同目录模式和模型转换为 TOML，不覆盖任何文件
     Migrate { source: PathBuf },
     /// 查看翻译模式
     Modes,
@@ -53,7 +53,7 @@ enum Command {
     Translate { text: Option<String> },
     /// 向每个提供商发送固定测试句，检查网络和 API
     Check,
-    /// 按上游 network_check 设置检查网络
+    /// 按 runtime 设置检查网络
     Network,
     /// 查看已脱敏的运行日志
     Logs {
@@ -112,25 +112,20 @@ fn start(args: Args) -> Result<()> {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    if let Command::Key { action } = command {
-        let path = args.config.unwrap_or_else(config::default_path);
-        let config = Config::load(&path)?;
-        return manage_key(action, &config);
-    }
     if let Command::Migrate { source } = command {
-        let dest = args.config.unwrap_or_else(config::default_path);
-        ensure!(
-            config::is_toml(&source) && !config::is_toml(&dest),
-            "迁移需要一个 TOML 源文件和一个 YAML 目标文件"
-        );
-        let old = Config::load(&source)?;
-        upstream::migrate(&dest, &old)?;
-        println!("已生成兼容配置：{}；未改动原文件。", dest.display());
+        let dest = args.config.unwrap_or_else(|| source.with_extension("toml"));
+        upstream::migrate(&source, &dest)?;
+        println!("已转换为 TOML：{}；未改动原文件。", dest.display());
         return Ok(());
     }
     let uses_default = args.config.is_none();
     let mut path = args.config.unwrap_or_else(config::default_path);
-    let created = match config::init(&path) {
+    let init = if uses_default {
+        config::init_default
+    } else {
+        config::init
+    };
+    let created = match init(&path) {
         Err(err)
             if uses_default
                 && err
@@ -139,7 +134,7 @@ fn start(args: Args) -> Result<()> {
         {
             app_log!(warn, "默认配置目录不可写，改用用户配置目录。");
             path = config::fallback_path()?;
-            config::init(&path)?
+            config::init_default(&path)?
         }
         result => result?,
     };
@@ -161,6 +156,9 @@ fn start(args: Args) -> Result<()> {
         eprintln!("已生成配置：{}", path.display());
     }
     let config = Config::load(&path)?;
+    if let Command::Key { action } = command {
+        return manage_key(action, &config);
+    }
     // These commands either bypass logging or intentionally keep stdout machine-readable.
     if matches!(
         command,

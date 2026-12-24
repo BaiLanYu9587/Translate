@@ -75,8 +75,10 @@ impl Drop for TaskScope {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
+    #[serde(with = "level_config")]
     pub level: LevelFilter,
     pub detail_max: usize,
     pub max_bytes: u64,
@@ -96,6 +98,27 @@ impl Default for Settings {
             info_max: 100,
             other_max: 100,
             cleanup_interval: 2.0,
+        }
+    }
+}
+
+mod level_config {
+    use log::LevelFilter;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        level: &LevelFilter,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&level.to_string().to_ascii_lowercase())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<LevelFilter, D::Error> {
+        match String::deserialize(deserializer)?.parse() {
+            Ok(level @ (LevelFilter::Info | LevelFilter::Debug | LevelFilter::Trace)) => Ok(level),
+            _ => Err(D::Error::custom("日志级别须为 info、debug 或 trace")),
         }
     }
 }

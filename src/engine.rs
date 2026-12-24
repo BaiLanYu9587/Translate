@@ -1109,12 +1109,15 @@ mod tests {
     }
 
     #[test]
-    fn yaml_restart_isolates_same_title_and_keeps_third_language_labels() -> Result<()> {
+    fn restart_isolates_same_title_and_keeps_third_language_labels() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("config/config.yaml");
-        crate::config::init(&path)?;
-        std::fs::write(&path, "use_local_cache: false\nrequest_min_interval: 0\n")?;
-        std::fs::write(path.with_file_name("models.yaml"), "{}")?;
+        let path = dir.path().join("config.toml");
+        let mut defaults = crate::upstream::current_defaults()?;
+        defaults.providers.clear();
+        let options = defaults.upstream.as_mut().unwrap();
+        options.store_enabled = false;
+        options.min_request_interval = 0.0;
+        crate::config::create(&path, &defaults)?;
         for (app, mode, input, translation, history) in [
             ("Telegram.exe", 9, "bonjour", "你好", None),
             ("Discord.exe", 9, "下次再见。", "다음에 봐요.", None),
@@ -1152,10 +1155,10 @@ mod tests {
     #[test]
     fn single_slot_cache_keeps_requested_direction_after_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("config/config.yaml");
+        let path = dir.path().join("config.toml");
         crate::config::init(&path)?;
-        std::fs::write(path.with_file_name("models.yaml"), "{}")?;
         let mut config = Config::load(&path)?;
+        config.providers.clear();
         config.storage.memory_entries = 1;
         config.storage.disk_entries = 1;
         let (url, request, worker) = serve(200, "", answer("Hello!"));
@@ -1177,14 +1180,12 @@ mod tests {
     #[test]
     fn short_custom_prompt_separates_forward_and_reverse_modes_and_rechecks_cache() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("config/config.yaml");
-        crate::config::init(&path)?;
-        std::fs::write(&path, "request_min_interval: 0\n")?;
-        std::fs::write(path.with_file_name("models.yaml"), "{}")?;
-        std::fs::write(
-            path.with_file_name("mode_config.yaml"),
-            "prompt_template: '{original_text}'\n",
-        )?;
+        let path = dir.path().join("config.toml");
+        let mut defaults = crate::upstream::current_defaults()?;
+        defaults.providers.clear();
+        defaults.upstream.as_mut().unwrap().min_request_interval = 0.0;
+        defaults.prompt.template = "{original_text}".into();
+        crate::config::create(&path, &defaults)?;
         let mut engine = Engine::new(Config::load(&path)?, dir.path())?;
         let run = |engine: &mut Engine, mode, input, result| -> Result<()> {
             engine.config.mode = mode;
