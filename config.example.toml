@@ -1,0 +1,57 @@
+# 模式 1：中英双向。运行 space-translate modes 查看其余内置模式。
+mode = 1
+max_text_chars = 500
+timeout_seconds = 18
+# 对中日/中韩语言对启用“跳过源语言提示”的方向判定；默认关闭。
+direction_detection = false
+# proxy = "http://127.0.0.1:7890"
+
+[hotkey]
+taps = 3
+interval_ms = 1000
+cooldown_ms = 2000
+# 鼠标位于主屏顶端排除区时不触发；0 表示关闭。
+mouse_top_exclusion_px = 50
+show_progress = true
+# 兼容原生 Edit 白名单。跨应用自动识别及排除规则见同目录 input_boxes.toml。
+auto_replace_apps = []
+
+[storage]
+# 分别设为 0 可禁用内存缓存、磁盘缓存和对话上下文。
+memory_entries = 200
+disk_entries = 5000
+context_pairs = 10
+# 对话默认只保留在内存中；启用后原文和译文会写入本地数据库。
+persist_context = false
+# 上下文按最后写入时间过期；0 表示不过期。清理间隔为小时，0 关闭定期清理。
+context_expire_days = 0
+cleanup_interval_hours = 1
+# 发送历史的 UTF-8 字节预算（含 XML 转义和重复历史槽）；0 不限制，保留默认翻译质量。
+# 仅保留完整的最近连续轮次，不截断原文或译文。
+context_max_bytes = 0
+
+# 按配置顺序尝试可用的提供商。
+[[providers]]
+name = "openai"
+protocol = "openai"
+model = "gpt-4.1-mini"
+key_env = "OPENAI_API_KEY"
+# 也可直接填写密钥；api_key 优先于环境变量和 Windows 凭据。
+# api_key = "在这里填写 API 密钥"
+# OpenAI 兼容服务在这里指定 API 根地址：
+# base_url = "https://api.example.com/v1"
+
+# [[providers]]
+# name = "anthropic"
+# protocol = "anthropic"
+# model = "claude-sonnet-4-6"
+# key_env = "ANTHROPIC_API_KEY"
+
+# [[providers]]
+# name = "gemini"
+# protocol = "gemini"
+# model = "gemini-2.5-flash"
+# key_env = "GEMINI_API_KEY"
+
+# `init` 生成的配置还会附上 [prompt].template 完整原版提示词，
+# 可直接编辑，并在控制台用 reload 重新加载。

@@ -1,0 +1,29 @@
+name: Windows x64 EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test EXE
+        shell: pwsh
+        run: |
+          ./build-release.ps1
+          ./target/release/space-translate.exe --version
+      - uses: actions/upload-artifact@v7
+        with:
+          path: target/release/space-translate.exe
+          archive: false
+          if-no-files-found: error

@@ -1,0 +1,23 @@
+# 修改后输入 reload inputs。true 自动识别各应用、浏览器的可编辑控件。
+# false 只启用下列显式规则及主配置的 auto_replace_apps（后者只支持原生 Edit）。
+auto_detect = false
+
+# Ctrl+Z 恢复本次原文（即使原框为空），Ctrl+Y 恢复译文。
+# 仅对原输入框中未被改动的回填生效，记录只保留在内存中。
+[undo]
+enabled = true
+max_history = 10
+expire_seconds = 300
+redo_enabled = true
+
+# 空框或仅剩触发次数以内的空格可直接填入；有文字时只替换唯一匹配的原文。
+# 可按实际 EXE 路径限制或排除应用。
+# [[app]]
+# path = 'C:\Program Files\YourEditor\Editor.exe'
+# controls = ['edit', 'document']
+# class_name = '实际的 UIA ClassName'
+# automation_id = '实际的 UIA AutomationId'
+
+# [[app]]
+# path = 'D:\Apps\FileManager.exe'
+# deny = true
