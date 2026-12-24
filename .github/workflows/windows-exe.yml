@@ -27,3 +27,30 @@ jobs:
           path: target/release/space-translate.exe
           archive: false
           if-no-files-found: error
+
+  publish:
+    name: Publish Windows EXE
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    concurrency: windows-exe-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: space-translate.exe
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo 'Skipping release: main has moved past this build.'
+            exit 0
+          fi
+          gh release create "windows-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" space-translate.exe \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Windows x64 #$GITHUB_RUN_NUMBER" \
+            --notes "Windows 10/11 x64. [构建记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)。"

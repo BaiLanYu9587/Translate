@@ -9,7 +9,7 @@
 
 ## 快速开始
 
-在 [GitHub Actions](https://github.com/BaiLanYu9587/Translate/actions/workflows/windows-exe.yml) 中打开最近一次成功的 `main` 构建，登录后从 **Artifacts** 下载 `space-translate.exe`。直接运行 EXE，无需解压或安装编译工具。
+从 [Releases](https://github.com/BaiLanYu9587/Translate/releases/latest) 的 **Assets** 下载 [`space-translate.exe`](https://github.com/BaiLanYu9587/Translate/releases/latest/download/space-translate.exe)。直接运行 EXE，无需解压或安装编译工具。
 
 把 EXE 放到可写的目录，并在该目录打开 PowerShell。以下以 Gemini 为例，按提示输入自己的 API 密钥：
 
@@ -113,7 +113,7 @@ redo_enabled = true
 
 ## 开发与构建
 
-推送到 `main` 后，GitHub Actions 会用 Rust 构建 Windows x64 EXE；也可在 **Actions → Windows x64 EXE → Run workflow** 手动构建。产物只有 `space-translate.exe`，不生成 ZIP。
+推送到 `main` 后，GitHub Actions 会用 Rust 构建并验证 Windows x64 EXE，通过后自动发布到 Releases。也可在 **Actions → Windows x64 EXE → Run workflow** 选择 `main` 手动触发。发布时只上传 `space-translate.exe`，不生成 ZIP。
 
 如需从源码在本机构建，使用 PowerShell 7 和 Windows x64 Rust 工具链（GNU 或 MSVC）：
 
