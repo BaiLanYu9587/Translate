@@ -1,47 +1,42 @@
 # 空格翻译 · Rust
 
-Windows 原生 Rust 实现。复制原文，聚焦目标输入框，连按三次空格。开启回填后，优先按复制时的选区替换，前后文字不变。空框或只有不超过触发次数的空格时可直接填入译文。原位置无法确认、输入或焦点已变化时只复制译文，日志说明原因。等待期间重新复制会保留新剪贴板。
+面向 Windows 10 / 11 x64 的 Rust 桌面翻译工具。**复制原文 → 聚焦目标输入框 → 连按三次空格**。译文自动复制到剪贴板；启用回填后，只有确认目标和替换范围时才写入输入框。
 
-## 启动
+- 内置 15 种翻译模式，默认中英双向，可在控制台输入模式编号切换。
+- 支持 OpenAI 兼容接口、Anthropic 和 Gemini，可配置多个模型依次尝试。
+- 使用语言检测、会话上下文、内存与 SQLite 缓存，并对译文进行质量检查。
+- 支持安全回填，以及在原输入框撤销和重做本次翻译。
 
-Windows 10 / 11 x64 使用同一份程序和相同的原文恢复快捷键，无需为不同系统单独配置。剪贴板仅含空白或零宽不可见字符时会在本地拒绝，不发送翻译请求。
+## 快速开始
 
-```powershell
-pwsh -File .\build-release.ps1
-$app = '.\target\release\space-translate.exe'
-& $app init
-& $app run
-```
+在 [GitHub Actions](https://github.com/BaiLanYu9587/Translate/actions/workflows/windows-exe.yml) 中打开最近一次成功的 `main` 构建，登录后从 **Artifacts** 下载 `space-translate.exe`。直接运行 EXE，无需解压或安装编译工具。
 
-`init` 生成 `config/config.yaml`、`config/mode_config.yaml`、`config/models.yaml`，不覆盖已有文件。也可以直接复制上游项目的三份 YAML。默认使用当前目录下的 `config/`；不可写时回退到 `~/.multitranslator/config/`。`--config` 可指定主配置路径，其余两份 YAML 从同一目录读取。
-
-已有 Rust 版 `config.toml` 可继续通过 `--config .\config.toml` 使用，也可无覆盖迁移：
+把 EXE 放到可写的目录，并在该目录打开 PowerShell。以下以 Gemini 为例，按提示输入自己的 API 密钥：
 
 ```powershell
-& $app --config .\config\config.yaml migrate .\config.toml
-& $app --config .\config\config.yaml run
+.\space-translate.exe init
+.\space-translate.exe key set gemini_provider
+.\space-translate.exe run
 ```
 
-迁移保留配置中的网关、模型、密钥、热键及自定义提示词，不修改原 TOML。
+复制一段文字，聚焦目标输入框，快速连按三次空格。翻译完成后，从剪贴板粘贴译文；如需自动回填，参见[输入框回填](#输入框回填)。纯空白或零宽不可见字符不会发送给模型。
 
-发布脚本需要 PowerShell 7 和 Windows x64 Rust 工具链（GNU 或 MSVC）。编译缓存固定保存在项目根目录的 `.cargo-target/`，后续使用相同工具链时复用依赖。脚本只将 EXE 更新到 `target/release/`，不生成 ZIP；缓存和 EXE 均被 Git 忽略。
-GNU 工具链遇到中文等非 ASCII 路径时，脚本会为这个缓存目录临时映射盘符，构建结束后解除，不会把缓存移到其他磁盘。
+## 配置
 
-推送到 GitHub 的 `main` 分支会自动构建 Windows x64 版，也可在 **Actions → Windows x64 EXE → Run workflow** 手动触发。成功后在该次运行的 **Artifacts** 中下载 `space-translate.exe`，无需解压。
-
-## 三份配置各管什么
+默认配置随 EXE 内置。`init` 在当前目录的 `config/` 下创建以下文件，不覆盖已有文件。默认目录不可写时会尝试 `~/.multitranslator/config/`；也可在各条命令中用 `--config` 指定主配置路径，其余文件从同一目录读取。若 `init` 输出了不同的位置，后续命令用 `--config` 指向该位置的 `config.yaml`。
 
 | 文件 | 设置 |
 | --- | --- |
 | `config.yaml` | 模式编号、键盘与进度提示、语言检测阈值、质量评分、缓存、代理、超时、重试、方向判定和日志保留 |
-| `mode_config.yaml` | 15 个原版模式、自定义语言对、语气词、文字特征、语言组和语言对规则；`prompt_template` 可编辑完整提示词 |
-| `models.yaml` | 以 `_provider` 结尾的提供商、`api_mode`、`api_base`、`api_key` 以及按顺序尝试的 `models` / `params` |
+| `mode_config.yaml` | 翻译模式、语言对、语气、文字特征、质量规则和提示词模板 |
+| `models.yaml` | 提供商、API 地址、模型列表和请求参数 |
+| `input_boxes.toml` | 输入框回填授权、排除规则、撤销与重做 |
 
-支持 OpenAI 兼容接口、Anthropic 和 Gemini。在 `models.yaml` 的 `api_key` 填写服务的原始密钥，不需要加密。如果复制自 Python 版且其中是 V2 密文，需要换成原始密钥。也可用 `key_env` 或 `key set <提供商名>` 保存到 Windows 凭据；该提供商必须存在于当前配置，且若设置了 `credential_name`，密钥会保存到该凭据名。`key remove <提供商名>` 使用相同映射删除凭据。不要分享含明文密钥的文件。允许 HTTPS 和本机回环 HTTP；只在信任的网关中填写相应服务的密钥。
+`models.yaml` 的提供商名称以 `_provider` 结尾，`api_mode` 为 `openai`、`anthropic` 或 `gemini`。配置所需的 `api_base`、`models` 和模型参数 `params`。推荐用 `key set <提供商名>` 把密钥存到 Windows 凭据管理器，或用 `key_env` 指定环境变量名。也可在 `api_key` 填写原始密钥，请勿提交或分享含明文密钥的配置。`key remove <提供商名>` 删除已保存的凭据；若配置了 `credential_name`，这两个命令使用该名称。API 地址支持 HTTPS 和本机回环 HTTP；只将密钥交给信任的网关。
 
-修改 `mode_config.yaml` 的 `prompt_template` 时须保留 `{original_text}`。按原版填充 `{input_lang}`、`{output_lang}`、`{dialogue_direction}`、`{default_lang}`、`{style_instruction}`、`{actual_source_tone}`、`{actual_target_tone}`、`{dialogue_history}` 和 `{direction_role}`。`config.yaml` 的 `direction_detection` 默认关闭；开启后，中日/中韩特殊语言对会使用不带源语言提示的方向判定。当前状态会直接显示在控制台主菜单中。控制台 `mode 9` 等命令即时切换，并把选择写回 YAML 的 `translation_mode`。编辑文件后输入 `reload`。
+`mode_config.yaml` 的 `prompt_template` 必须包含 `{original_text}`。语言、风格和上下文占位符可参考内置模板；只有保留 `{dialogue_history}`，请求才会包含会话历史。`direction_detection` 默认关闭，开启后用于中日、中韩特殊语言对。控制台输入 `mode 9` 或直接输入 `9` 会即时切换并保存 `translation_mode`。编辑配置后输入 `reload`。
 
-## 聊天框、网页输入框和搜索框
+## 输入框回填
 
 `edit inputs` 打开主配置旁的 `input_boxes.toml`（不存在时创建），`reload inputs` 单独重载，`status` 显示当前策略。加载错误时保留上一组有效规则。启用自动识别后，无需逐个添加软件；根据 Windows UI Automation 报告的焦点、控件类型、应用归属、密码及只读状态和定向写入能力判定。新建配置默认关闭自动识别。
 
@@ -104,26 +99,38 @@ redo_enabled = true
 - 排查撤销：输入 `debug on`，重新翻译，在原输入框按 `Ctrl+Z`，再输入 `logs 100`，按同一任务号查看回填授权、记录是否建立、失效原因及写入结果。若要查看预检查、控件身份、匹配策略等更细的决策，用 `debug trace`。结束后输入 `debug off`。剪贴板读取和输入框识别可并行，耗时不能直接相加。
 - 详细日志同时显示并写入 `logs/app.log`。命令只对本次运行生效，重载后按配置恢复。可在 `config.yaml` 的 `logging` 下设置 `level: info`、`debug` 或 `trace`；省略或为 `null` 时沿用 `debug_mode`。`detail_max` 默认保留最近 1000 条 DEBUG/TRACE，不占用 INFO 和警告/错误的条数配额。文件仍按大小轮转，超过条数配额后按清理间隔整理。
 - 不记录原文、译文、提示词正文、密钥、窗口标题或普通按键。日志在后台写入，输出过慢导致队列满时会跳过部分记录并提示数量。正常退出会等待已排队的日志写完；强制结束进程可能丢失末尾记录。
-- 重新复制会中断旧的网络等待和重试，不用等到模型超时。已发送的请求仍可能计费。切换焦点或继续输入只取消回填，不取消复制译文。`keyboard_listener.space_trigger_cooldown` 和 `request_min_interval` 分别控制触发冷却和请求间隔，单位为秒；旧配置仍按原值执行。
+- 重新复制会中断旧的网络等待和重试，不用等到模型超时。已发送的请求仍可能计费。切换焦点或继续输入只取消回填，不取消复制译文。`keyboard_listener.space_trigger_cooldown` 和 `request_min_interval` 分别控制触发冷却和请求间隔，单位为秒。
 - 翻译历史和回填授权分别判断。翻译触发时，优先使用 Windows UI Automation 能确认的、包含当前输入框的选中标签或列表项；同一会话重建输入框时可继续复用。否则仅在当前编辑器身份和可区分的窗口标题都可确认时启用历史。通用窗口标题、焦点变化或身份不确定时，本次不使用历史，翻译仍正常进行。不搜索整个控件树，也不读取聊天记录。
 - 支持前置计数、明确标注的未读计数（含浏览器标题中间）、带分隔符的输入状态和已识别的账号标题计数。`项目 12`、`账号 2` 及无法判断是不是计数的 `项目 (2)` 保留。不同窗口、账号、会话和模式独立；若应用对多个会话暴露完全相同的可访问身份，Windows 没有通用方法可靠区分，建议在应用标题中显示聊天和账号。
 - 排查上下文中断时，输入 `debug on`，按同一任务号查看 `会话编号`、`可用轮数`、`提示词历史轮数`，以及窗口、编辑器、标题范围和语义身份相对上次确认是否变化。编号按实际历史键分配，包含模式维度；编号复用不代表历史仍在。编号仅用于本次运行的诊断，诊断索引淘汰后可能分配新号。不记录标题、账号、原始控件标识或对话内容。
-- 桌面历史仅保存在内存，兼容配置重载时保留，退出后不恢复。历史是已完成的翻译，不代表消息已经发送；非连续重复原文仍按顺序保留。`context_max_count` 限制轮数，`context_max_bytes` 限制实际发送的历史 UTF-8 字节数（默认 `0`，不缩短上下文），只移除最早的完整轮次。YAML 用 `chat_context_cleanup_days`、TOML 用 `storage.context_expire_days` 控制过期，`0` 表示不过期。自定义模板须包含 `{dialogue_history}` 才会把历史发给模型。
+- 桌面会话历史仅保存在内存，退出后不恢复。历史记录的是已完成的翻译，不代表消息已发送。`context_max_count` 限制轮数，`context_max_bytes` 限制发送的历史字节数（`0` 不限），超限时移除最早的完整轮次。`chat_context_cleanup_days` 控制过期，`0` 表示不过期。
 - 输入 `clear recent` 后再输入 `y`，仅清除最近一次桌面翻译所属会话及模式的内存历史；确认时若最近会话已不同，不会删除其他历史。`clear context` 清除全部对话历史，并仅删除能验证归属的历史文件。
-- SQLite 默认路径为 `data/translation_cache.db`。缓存键包含实际提示词、翻译模式和源/目标语言，新旧表无需手工清理。容量按有效条目计，更新已有译文不会提前淘汰其他条目。容量只有一条时优先保留实际请求的翻译方向。原有 TOML 模式仍使用自己的 SQLite 文件。
-- YAML 中 `cache_max_entries` 控制内存条数；新配置的 `disk_cache_max_entries` 为 5000，旧配置未指定时沿用内存条数。`cache_expire_days` 可独立设置译文的有效天数，省略或 `null` 沿用 `chat_context_cleanup_days`，`0` 表示不自动过期。
-- 开启 `cache_auto_save` 后，译文可先使用，缓存按 `cache_write_delay`（秒）和 `cache_batch_size`（条）在后台写入。`save-cache`、重载和正常退出时会等待已排队的写入；强制结束进程可能丢失最近尚未落盘的缓存。关闭自动保存时仍需手动 `save-cache`。
-- 旧配置中的 `cache_batch_size: 0` 按单条写入处理。批次或延迟无效时分别回退到 300 条或 0.8 秒，启动和重载会提示对应字段，不打印原始值；禁用磁盘自动保存时忽略这两项。
-- SQLite 暂时忙碌或磁盘已满时，内存缓存仍可用，后台会延迟重试。待写队列有容量上限；故障排除后可用 `save-cache` 立即尝试保存。清除上下文不必等待缓存写入。多个新版进程共用同一数据库时，清除缓存会使其他进程尚未保存的旧记录失效；请先退出旧版程序再升级。
+- SQLite 默认存放在 `data/translation_cache.db`。缓存按实际提示词、翻译模式和源/目标语言区分，由 `cache_max_entries` 和 `disk_cache_max_entries` 分别限制内存和磁盘条数。`cache_expire_days` 可独立设置译文的有效期；省略或为 `null` 时沿用 `chat_context_cleanup_days`，`0` 表示不自动过期。
+- 开启 `cache_auto_save` 后，译文可先使用，缓存按 `cache_write_delay`（秒）和 `cache_batch_size`（条）在后台写入。`save-cache`、重载和正常退出时会等待已排队的写入；强制结束进程可能丢失尚未落盘的缓存。关闭自动保存时仍可手动执行 `save-cache`。
+- SQLite 暂时忙碌或磁盘已满时，内存缓存仍可用。故障排除后可用 `save-cache` 立即尝试保存。多个实例共用数据库时，清除缓存也会使其他实例尚未保存的旧条目失效。
 - 数据库旁的 `.generation` 文件仅保存清除标记，不含原文或译文。共用数据库的进程通过它同步清除操作，正常的内存命中不查 SQLite。请勿在运行时删除、替换或编辑此文件。如需迁移缓存，请退出所有实例后复制数据库，标记文件会自动重建。
 - 翻译时进度环显示在鼠标指针正右侧，圆心与指针尖端水平对齐。右侧空间不足时移到左侧，上下边缘自动避让。尺寸和间距按指针所在显示器的 DPI 缩放。
+
+## 开发与构建
+
+推送到 `main` 后，GitHub Actions 会用 Rust 构建 Windows x64 EXE；也可在 **Actions → Windows x64 EXE → Run workflow** 手动构建。产物只有 `space-translate.exe`，不生成 ZIP。
+
+如需从源码在本机构建，使用 PowerShell 7 和 Windows x64 Rust 工具链（GNU 或 MSVC）：
+
+```powershell
+pwsh -File .\build-release.ps1
+```
+
+脚本将产物放到 `target/release/space-translate.exe`，编译缓存留在 `.cargo-target/`。Windows GNU 工具链遇到中文等非 ASCII 路径时，脚本会临时映射盘符并在结束后解除。编译缓存和 EXE 均不进入 Git。
 
 测试热键流程和退出时的剪贴板恢复：`cargo test desktop::e2e::isolated_`。测试使用私有 Windows 窗口站、真实 UI Automation 和独立剪贴板，模拟焦点观测、坐标命中和输入事件，不使用当前桌面。另有需专用交互会话的 `dedicated_interactive_hotkey_worker_production_uia` 测试，默认跳过。
 
 验证真实聊天软件或浏览器的鼠标命中：将 `SPACE_TRANSLATE_E2E_INPUT_HWND` 设为测试窗口句柄（十进制），让可见的输入框保持焦点，运行 `cargo test live_app_pointer_identity -- --ignored`。测试只读取 UIA 控件身份和几何位置，不读取输入框内容、不发送按键、不使用剪贴板。
 
-## 实现边界
+## 使用限制
 
-保留原版的可用配置和业务流程，不搬运 Python/Qt、PyInstaller、Python 事件循环、aiohttp 的专用连接池/SSL 选项或原版空实现。语言识别使用 Rust 的 whatlang 与原版配置中的文字规则，模型、短文本与 CLD2 的判定可能不同。Windows 原生进度环读取原配置中适用的尺寸、轮廓、主色和动画间隔；没有 Qt 文本控件的主题属性不参与渲染。回填不模拟全局按键。Windows UI Automation 无法把比较原值和写入合并为原子操作；最后一次检查与写入之间若发生并发修改，仍可能覆盖同一个输入框中的新内容。
+短文本的语言判定可能不准确，可用翻译模式限定语言范围。窗口或控件不能可靠识别时，程序只复制译文，不强行回填。Windows UI Automation 无法将最后一次内容检查和写入合为一步；若同一输入框恰在两者之间被修改，仍有覆盖新内容的风险。
 
-许可证：[GPL-3.0](LICENSE)。
+## 许可证
+
+[GPL-3.0-only](LICENSE)。
