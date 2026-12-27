@@ -558,7 +558,7 @@ fn parse_modes(modes: &Value, defaults: &[Mode]) -> Result<Vec<Mode>> {
     Ok(result)
 }
 
-fn language(name: &str) -> Result<Lang> {
+pub(crate) fn language(name: &str) -> Result<Lang> {
     use Lang::*;
     let language = match name.to_ascii_lowercase().as_str() {
         "zh" | "zh-cn" | "zh-tw" | "中文" | "汉语" | "chinese" => Cmn,

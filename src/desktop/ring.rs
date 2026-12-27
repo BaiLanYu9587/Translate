@@ -647,6 +647,7 @@ mod tests {
         };
         assert_ne!(unsafe { GetMonitorInfoW(monitor, &mut info) }, 0);
         let foreground = unsafe { GetForegroundWindow() };
+        let preset = crate::upstream::current_defaults().unwrap().progress;
         let large = ProgressStyle {
             accent: style().accent,
             ..Default::default()
@@ -654,15 +655,21 @@ mod tests {
         for (style, dpi, side) in [
             (style(), 96, 25),
             (style(), 192, 50),
+            (preset, 96, 25),
+            (preset, 192, 50),
             (large, 96, 32),
             (large, 192, 64),
         ] {
             let geometry = Geometry::new(style, dpi);
+            assert_eq!((geometry.width, geometry.height), (side, side));
             ring.present(250, style, geometry, cursor, info.rcWork)
                 .unwrap();
             let pixels = unsafe { slice::from_raw_parts(ring.bits, (side * side) as usize) };
             assert!(pixels.contains(&0));
-            assert!(pixels.contains(&0xff4a86e8), "前景圆弧没有清晰的实心像素");
+            assert!(
+                pixels.contains(&(0xff000000 | style.accent.unwrap())),
+                "前景圆弧没有清晰的实心像素"
+            );
             let mut bounds = RECT::default();
             assert_ne!(unsafe { GetWindowRect(ring.hwnd, &mut bounds) }, 0);
             let expected = geometry.origin(cursor, info.rcWork);

@@ -30,10 +30,8 @@ pub(crate) struct Engine {
     pub config: Config,
     pub store: Store,
     network: Arc<Network>,
-    providers: Arc<[Provider]>,
     prompt: prompt::Compiled,
     memo: Option<Memo>,
-    missing: Vec<String>,
     diagnostics: Arc<Snapshot>,
     last_attempt: Option<Instant>,
     active_desktop: Option<Digest>,
@@ -166,12 +164,13 @@ impl Engine {
                 providers.push(provider);
             }
         }
-        let diagnostics = Arc::new(Snapshot::new(&config, &providers, missing.clone())?);
+        let missing_count = missing.len();
+        let diagnostics = Arc::new(Snapshot::new(&config, providers, missing)?);
         let store = Store::new(dir, &config.storage, config.upstream.as_ref())?;
         app_log!(info, target: crate::logging::MENU_EVENT,
-            "配置加载成功：可用模型 {}，未启用模型 {}",
-            providers.len(),
-            missing.len()
+            "配置加载成功：已配置模型 {}，未启用模型 {}",
+            diagnostics.providers.len(),
+            missing_count
         );
         let options = config.upstream.as_ref();
         let network = Arc::new(Network {
@@ -197,8 +196,6 @@ impl Engine {
             store,
             network,
             memo,
-            providers: providers.into(),
-            missing,
             diagnostics,
             last_attempt: None,
             active_desktop: None,
@@ -207,38 +204,7 @@ impl Engine {
     }
 
     pub(crate) fn require_provider(&self) -> Result<()> {
-        if self.providers.is_empty() {
-            app_log!(
-                debug,
-                "翻译无法发送：类别=无可用提供商，未启用数量={}",
-                self.missing.len()
-            );
-            bail!(
-                "没有配置可用的提供商。请在配置中设置 api_key，或使用 `key set <名称>` / 环境变量提供密钥。{}",
-                if self.missing.is_empty() {
-                    String::new()
-                } else {
-                    format!("缺少密钥：{}", self.missing.join("、"))
-                }
-            );
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn status(&self) {
-        let names: Vec<&str> = self.providers.iter().map(Provider::name).collect();
-        println!(
-            "可用提供商：{}",
-            if names.is_empty() {
-                "无".into()
-            } else {
-                names.join(" → ")
-            }
-        );
-        if !self.missing.is_empty() {
-            println!("缺少密钥：{}", self.missing.join("、"));
-        }
+        self.diagnostics.require_provider()
     }
 
     pub(crate) fn diagnostic_snapshot(&self) -> Arc<Snapshot> {
@@ -264,7 +230,7 @@ impl Engine {
         let text = match &plan.cached {
             Some(_) => None,
             None => Some(self.network.fetch(
-                &self.providers,
+                &self.diagnostics.providers,
                 source,
                 &plan,
                 &mut self.last_attempt,
@@ -292,11 +258,11 @@ impl Engine {
             None
         } else {
             let network = engine.network.clone();
-            let providers = engine.providers.clone();
+            let diagnostics = engine.diagnostics.clone();
             let mut last = engine.last_attempt;
             drop(engine);
             let answer = network.fetch(
-                &providers,
+                &diagnostics.providers,
                 source,
                 &plan,
                 &mut last,
@@ -328,8 +294,22 @@ impl Engine {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn set_primary_language(&mut self, primary: Lang) {
+        if self.config.primary_language != primary {
+            self.config.primary_language = primary;
+            self.clear_memo();
+            self.active_desktop = None;
+        }
+    }
+
     pub(crate) fn inherit_history(&mut self, previous: &mut Self) {
-        let modes: Vec<Digest> = self.config.modes.iter().map(mode_scope).collect();
+        let modes: Vec<Digest> = self
+            .config
+            .modes
+            .iter()
+            .map(|mode| mode_scope(mode, self.config.primary_language))
+            .collect();
         self.store.inherit_history(&mut previous.store, &modes);
         self.session_numbers = previous.session_numbers.take();
         self.active_desktop = previous
@@ -378,6 +358,16 @@ impl Engine {
                 crate::store::error_kind(&error)
             );
         }
+        let primary = self.config.primary_language;
+        let detect_direction = || {
+            prompt::direction_with_options(
+                source,
+                mode,
+                primary,
+                &self.config.quality,
+                self.config.direction_detection,
+            )
+        };
         let mut direction_reused = true;
         let memo = self.memo.as_mut().map(|memo| {
             let direction_scope = if self.config.direction_detection {
@@ -388,28 +378,10 @@ impl Engine {
             let id = digest(&[&mode.id.to_string(), direction_scope, source]);
             memo.directions.get_or_insert_mut(id, || {
                 direction_reused = false;
-                (
-                    prompt::direction_with_options(
-                        source,
-                        mode,
-                        &self.config.quality,
-                        self.config.direction_detection,
-                    ),
-                    None,
-                )
+                (detect_direction(), None)
             })
         });
-        let direction = memo.as_deref().map_or_else(
-            || {
-                prompt::direction_with_options(
-                    source,
-                    mode,
-                    &self.config.quality,
-                    self.config.direction_detection,
-                )
-            },
-            |entry| entry.0,
-        );
+        let direction = memo.as_deref().map_or_else(detect_direction, |entry| entry.0);
         app_log!(
             trace,
             "翻译方向备忘：已启用={}，已复用={}",
@@ -425,7 +397,7 @@ impl Engine {
             );
         }
         let detected = Instant::now();
-        let scope = mode_scope(mode);
+        let scope = mode_scope(mode, primary);
         let mut session = window
             .filter(|window| {
                 let eligible = self.store.tracks_context()
@@ -434,7 +406,7 @@ impl Engine {
                 app_log!(trace, "窗口上下文资格：可用={}", eligible);
                 eligible
             })
-            .map(|window| (session_key(mode, &window), window.persistent));
+            .map(|window| (session_key(mode, primary, &window), window.persistent));
         let observation = if log::log_enabled!(log::Level::Debug)
             && let Some((key, false)) = session
         {
@@ -615,6 +587,7 @@ impl Engine {
                     let reverse = prompt::direction_with_options(
                         &text,
                         mode,
+                        direction.primary,
                         &self.config.quality,
                         self.config.direction_detection,
                     );
@@ -792,7 +765,11 @@ impl Network {
             app_log!(trace, "发送服务请求：尝试={attempt}/{attempts}");
             *last = Some(Instant::now());
             let result = provider.complete(&self.client, rendered).await;
-            let retryable = result.as_ref().is_err_and(|err| err.is::<api::Retryable>());
+            let retryable = result
+                .as_ref()
+                .err()
+                .and_then(|err| err.downcast_ref::<api::RequestError>())
+                .is_some_and(api::RequestError::retryable);
             if attempt == attempts || !retryable {
                 if result.is_err() {
                     app_log!(
@@ -836,12 +813,12 @@ fn assess(
     settings.assess(source, result, from, target, history)
 }
 
-fn mode_scope(mode: &Mode) -> Digest {
+fn mode_scope(mode: &Mode, primary: Lang) -> Digest {
     digest(&[
         &mode.id.to_string(),
         mode.source.code(),
         mode.target.code(),
-        mode.fallback.code(),
+        primary.code(),
         &mode.style,
         mode.source_name.as_deref().unwrap_or(""),
         mode.target_name.as_deref().unwrap_or(""),
@@ -849,8 +826,8 @@ fn mode_scope(mode: &Mode) -> Digest {
     ])
 }
 
-fn session_key(mode: &Mode, conversation: &Conversation<'_>) -> Digest {
-    // Keep history-v2's persisted key byte-for-byte compatible with existing files and SQLite.
+fn session_key(mode: &Mode, primary: Lang, conversation: &Conversation<'_>) -> Digest {
+    // Reuse history-v2 when the old fallback and the new primary are the same.
     let legacy = digest(&[
         if conversation.persistent {
             "history-v2"
@@ -862,13 +839,13 @@ fn session_key(mode: &Mode, conversation: &Conversation<'_>) -> Digest {
         &mode.id.to_string(),
         mode.source.code(),
         mode.target.code(),
-        mode.fallback.code(),
+        primary.code(),
         &mode.style,
     ]);
     if conversation.persistent {
         legacy
     } else {
-        let scope = mode_scope(mode);
+        let scope = mode_scope(mode, primary);
         let mut hasher = Sha256::new();
         hasher.update(legacy);
         hasher.update(scope);
@@ -877,8 +854,14 @@ fn session_key(mode: &Mode, conversation: &Conversation<'_>) -> Digest {
 }
 
 fn translation_key(mode: &Mode, direction: prompt::Direction, rendered: &str) -> Digest {
+    // Short custom templates may omit both the role and the primary language.
+    let namespace = if direction.primary == mode.source {
+        "translation-v2"
+    } else {
+        direction.primary.code()
+    };
     digest(&[
-        "translation-v2",
+        namespace,
         &mode.id.to_string(),
         &mode.style,
         direction.source.map_or("unknown", |lang| lang.code()),
@@ -984,7 +967,15 @@ mod tests {
             ),
         )?;
         let mut engine = Engine::new(Config::load(&path)?, dir.path())?;
+        assert_eq!(
+            engine.diagnostics.providers[0].status(),
+            api::ProviderStatus::Unverified
+        );
         assert_eq!(engine.translate("你好", None)?, "Hello!");
+        assert_eq!(
+            engine.diagnostics.providers[0].status(),
+            api::ProviderStatus::Verified
+        );
         let request = request.recv()?;
         assert!(
             request
@@ -994,6 +985,54 @@ mod tests {
         assert!(!request.line.contains("test-inline-key"));
         worker.join().unwrap();
         Ok(())
+    }
+
+    #[test]
+    fn retries_rate_limited_translation_and_records_the_success() -> Result<()> {
+        use std::{io::Write, net::TcpListener, thread};
+
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = thread::spawn(move || -> Result<()> {
+            for (status, body) in [(429, String::new()), (200, answer("Hello!"))] {
+                let mut stream = crate::diagnostics::tests::request(&listener)?;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            }
+            Ok(())
+        });
+        let mut config = Config::default();
+        config.upstream = Some(crate::upstream::Options {
+            min_request_interval: 0.0,
+            retry: crate::upstream::Retry {
+                attempts: 2,
+                min_delay: 0.0,
+                ..Default::default()
+            },
+            cache_path: dir.path().join("cache.sqlite3"),
+            file_root: dir.path().into(),
+            store_enabled: false,
+            ..Default::default()
+        });
+        let mut local = service(url, "retry-test");
+        local.api_key = Some("test-key".into());
+        config.providers.push(local);
+        let mut engine = Engine::new(config, dir.path())?;
+        assert_eq!(engine.translate("你好", None)?, "Hello!");
+        assert_eq!(
+            engine.diagnostics.providers[0].status(),
+            api::ProviderStatus::Verified
+        );
+        server.join().unwrap()?;
+        Ok(())
+    }
+
+    fn replace_providers(engine: &mut Engine, providers: Vec<Provider>) {
+        Arc::get_mut(&mut engine.diagnostics).unwrap().providers = providers;
     }
 
     #[test]
@@ -1010,7 +1049,7 @@ mod tests {
         ] {
             engine.config.mode = mode;
             let (url, request, worker) = serve(200, "", answer(translation));
-            engine.providers = Arc::from([Provider::new(&service(url, "chat"), None)?]);
+            replace_providers(&mut engine, vec![Provider::new(&service(url, "chat"), None)?]);
             let window = Some(Conversation {
                 identity,
                 title,
@@ -1030,6 +1069,13 @@ mod tests {
 
     #[test]
     fn falls_back_then_reuses_disk_cache_and_isolates_context() -> Result<()> {
+        for newline in ["\n", "\r\n"] {
+            check_fallback_cache_and_context(newline)?;
+        }
+        Ok(())
+    }
+
+    fn check_fallback_cache_and_context(newline: &str) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (bad_url, bad_request, bad_worker) = serve(200, "", answer("你好"));
         let (good_url, good_request, good_worker) = serve(200, "", answer("Hello!"));
@@ -1040,6 +1086,13 @@ mod tests {
             ],
             ..Config::default()
         };
+        config.prompt.template = config
+            .prompt
+            .template
+            .replace("\r\n", "\n")
+            .replace('\n', newline)
+            .into();
+        let original_line = format!("{newline}       再见{newline}");
         config.storage.persist_context = true;
         let mut engine = Engine::new(config, dir.path())?;
         assert_eq!(
@@ -1071,14 +1124,14 @@ mod tests {
         assert!(prompt_a.contains("<dialogue index=\"1\" direction=\"ME→Counterpart\">"));
         assert!(prompt_a.contains("<original language=\"zh\">你好</original>"));
         assert!(prompt_a.contains("<translation language=\"en\">Hello!</translation>"));
-        assert!(prompt_a.contains("       再见\n"));
+        assert!(prompt_a.contains(&original_line));
         worker_a.join().unwrap();
 
         let (url_b, request_b, worker_b) = serve(200, "", answer("See you!"));
-        engine.providers = Arc::from([Provider::new(
-            &service(url_b, "engine-test-window-b"),
-            None,
-        )?]);
+        replace_providers(
+            &mut engine,
+            vec![Provider::new(&service(url_b, "engine-test-window-b"), None)?],
+        );
         assert_eq!(
             engine.translate("再见", persistent("Discord.exe", "Alice"))?,
             "See you!"
@@ -1086,13 +1139,16 @@ mod tests {
         let body_b = request_b.recv()?.body;
         let prompt_b = body_b["messages"][0]["content"].as_str().unwrap();
         assert!(!prompt_b.contains("<dialogue index="));
-        assert!(prompt_b.contains("       再见\n"));
+        assert!(prompt_b.contains(&original_line));
         worker_b.join().unwrap();
 
         // Same app and conversation, different language pair: never label English history as Korean.
         engine.config.mode = 9;
         let (url, request, worker) = serve(200, "", answer("안녕하세요!"));
-        engine.providers = Arc::from([Provider::new(&service(url, "engine-test-korean"), None)?]);
+        replace_providers(
+            &mut engine,
+            vec![Provider::new(&service(url, "engine-test-korean"), None)?],
+        );
         assert_eq!(
             engine.translate("你好", persistent("Telegram.exe", "Alice"))?,
             "안녕하세요!"
@@ -1167,7 +1223,7 @@ mod tests {
         assert_eq!(engine.translate("你好！", None)?, "Hello!");
         request.recv_timeout(Duration::from_secs(2))?;
         worker.join().unwrap();
-        engine.providers = Arc::default();
+        replace_providers(&mut engine, Vec::new());
         assert_eq!(engine.translate("你好！", None)?, "Hello!");
         let mut config = engine.config;
         config.providers.clear();
@@ -1190,7 +1246,7 @@ mod tests {
         let run = |engine: &mut Engine, mode, input, result| -> Result<()> {
             engine.config.mode = mode;
             let (url, request, worker) = serve(200, "", answer(result));
-            engine.providers = Arc::from([Provider::new(&service(url, "test-short-cache"), None)?]);
+            replace_providers(engine, vec![Provider::new(&service(url, "test-short-cache"), None)?]);
             assert_eq!(engine.translate(input, None)?, result);
             let body = request.recv_timeout(Duration::from_secs(2))?.body;
             assert_eq!(body["messages"][0]["content"], input);
@@ -1198,7 +1254,7 @@ mod tests {
             Ok(())
         };
         run(&mut engine, 1, "你好！", "Hello!")?;
-        engine.providers = Arc::default();
+        replace_providers(&mut engine, Vec::new());
         assert_eq!(engine.translate("Hello!", None)?, "你好！");
         run(&mut engine, 8, "你好！", "안녕!")?;
         run(&mut engine, 9, "你好！", "안녕하세요!")?;
@@ -1255,8 +1311,10 @@ mod tests {
         ] {
             engine.config.mode = engine.config.mode(number.parse()?)?.id;
             let (url, request, worker) = serve(200, "", answer(answer_text));
-            engine.providers =
-                Arc::from([Provider::new(&service(url, "engine-test-prompt"), None)?]);
+            replace_providers(
+                &mut engine,
+                vec![Provider::new(&service(url, "engine-test-prompt"), None)?],
+            );
             assert_eq!(engine.translate(text, None)?, answer_text);
             let body = request.recv()?.body;
             let rendered = body["messages"][0]["content"].as_str().unwrap();
@@ -1330,7 +1388,7 @@ mod tests {
         );
         let mut engine = engine.lock().unwrap();
         assert!(!engine.requesting());
-        engine.providers = Arc::from([engine.providers[1].clone()]);
+        Arc::get_mut(&mut engine.diagnostics).unwrap().providers.remove(0);
         assert_eq!(
             engine.translate("再见", persistent("test", "chat"))?,
             "Goodbye!"
@@ -1428,8 +1486,8 @@ mod tests {
             title,
             persistent,
         };
-        let key = session_key(mode, &conversation);
-        let scope = mode_scope(mode);
+        let key = session_key(mode, engine.config.primary_language, &conversation);
+        let scope = mode_scope(mode, engine.config.primary_language);
         let direction = prompt::direction(original, mode, &engine.config.quality);
         engine
             .store
@@ -1691,7 +1749,7 @@ mod tests {
             persistent: true,
         };
         assert_eq!(
-            session_key(mode, &conversation),
+            session_key(mode, config.primary_language, &conversation),
             digest(&[
                 "history-v2",
                 "reliable-id",
@@ -1703,6 +1761,44 @@ mod tests {
                 &mode.style,
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn primary_switch_isolates_third_language_and_does_not_reverse_it_into_the_pair() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut config = crate::upstream::current_defaults()?;
+        config.mode = 9;
+        config.prompt.template = "{original_text}".into();
+        config.providers = vec![service("http://127.0.0.1:1".into(), "offline")];
+        let path = root.path().join("config.toml");
+        crate::config::create(&path, &config)?;
+        let mut engine = Engine::new(Config::load(&path)?, root.path())?;
+        let first = engine.prepare("Hello", None)?;
+        assert_eq!(first.direction.target, Lang::Cmn);
+        let first_key = first.key;
+        engine.finish("Hello", first, Some("你好".into()))?;
+        let outgoing = engine.prepare("你好", None)?;
+        assert_eq!(outgoing.direction.target, Lang::Kor);
+        assert!(outgoing.cached.is_none(), "第三语言不能反向污染中韩互译");
+        let chat = || persistent("Editor", "Alice");
+        let before = engine.prepare("Hello", chat())?;
+        let old_session = before.session.unwrap().0;
+        engine.finish("Hello", before, None)?;
+        engine.set_primary_language(Lang::Kor);
+        let after = engine.prepare("Hello", chat())?;
+        assert_ne!(after.session.unwrap().0, old_session);
+        assert!(!after.has_context);
+        assert_eq!(after.direction.target, Lang::Kor);
+        assert_ne!(after.key, first_key);
+        assert!(after.cached.is_none());
+        let inbound = engine.prepare("你好", None)?;
+        assert_eq!(inbound.direction.target, Lang::Kor);
+        assert!(inbound.direction.role == prompt::Role::Incoming);
+        assert_ne!(inbound.key, outgoing.key);
+        assert_eq!(engine.prepare("안녕하세요", None)?.direction.target, Lang::Cmn);
+        engine.set_primary_language(Lang::Cmn);
+        assert_eq!(engine.prepare("Hello", None)?.cached.as_deref(), Some("你好"));
         Ok(())
     }
 

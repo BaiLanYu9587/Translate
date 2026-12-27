@@ -62,7 +62,7 @@ border = "#dddddd"
 [main.gui_progress]
 window_width = 25
 window_height = 25
-circle_radius = 5
+circle_radius = 6
 circle_width = 3
 animation_interval = 80
 

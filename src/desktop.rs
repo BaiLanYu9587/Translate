@@ -7,7 +7,10 @@ mod input_rules;
 mod native_edit;
 mod pointer;
 mod undo;
-pub(crate) use input_rules::ensure_file as ensure_input_file;
+pub(crate) use input_rules::{
+    ensure_file as ensure_input_file, ensure_initial_input_file,
+    save_auto_detect as save_input_auto_detect,
+};
 mod events;
 mod ring;
 mod selection;
@@ -304,7 +307,7 @@ fn intent(
 ) -> Check<Intent> {
     let apps = &settings.auto_replace_apps;
     if apps.is_empty() {
-        return Err("白名单为空且自动识别已关闭，请用 edit inputs 配置回填");
+        return Err("白名单为空且自动识别已关闭，输入 backfill on 开启自动回填");
     }
     let focus = focus.ok_or("未找到有键盘焦点的可用输入框")?;
     let native = edit_target::native_kind(focus)?;

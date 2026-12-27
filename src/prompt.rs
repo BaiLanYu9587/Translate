@@ -42,28 +42,31 @@ pub(crate) struct Direction {
     pub source: Option<Lang>,
     pub target: Lang,
     pub role: Role,
+    pub primary: Lang,
 }
 
+#[cfg(test)]
 pub(crate) fn direction(text: &str, mode: &Mode, settings: &quality::Settings) -> Direction {
-    direction_with_options(text, mode, settings, false)
+    direction_with_options(text, mode, Lang::Cmn, settings, false)
 }
 
 pub(crate) fn direction_with_options(
     text: &str,
     mode: &Mode,
+    primary: Lang,
     settings: &quality::Settings,
     direction_detection: bool,
 ) -> Direction {
-    let source = if direction_detection && settings.skip_source_detection(mode.source, mode.target)
-    {
+    let partner = mode.partner(primary);
+    let source = if direction_detection && settings.skip_source_detection(primary, partner) {
         settings.detect_without_hint(text)
     } else {
-        settings.detect(text, mode.source)
+        settings.detect(text, primary)
     };
     let (target, role) = match source {
-        Some(lang) if lang == mode.source => (mode.target, Role::Outgoing),
-        Some(lang) if lang == mode.target => (mode.source, Role::Incoming),
-        _ => (mode.fallback, Role::Unknown),
+        Some(lang) if lang == primary => (partner, Role::Outgoing),
+        Some(_) => (primary, Role::Incoming),
+        None => (primary, Role::Unknown),
     };
     app_log!(
         debug,
@@ -76,16 +79,16 @@ pub(crate) fn direction_with_options(
             Role::Unknown => "未知",
         },
         match role {
-            Role::Outgoing => "匹配模式原语言",
-            Role::Incoming => "匹配模式目标语言",
-            Role::Unknown if source.is_some() => "模式外语言使用回退目标",
-            Role::Unknown => "语言不确定使用回退目标",
+            Role::Outgoing => "主语言译为对方语言",
+            Role::Incoming => "非主语言译为主语言",
+            Role::Unknown => "语言不确定，译为主语言",
         }
     );
     Direction {
         source,
         target,
         role,
+        primary,
     }
 }
 
@@ -371,24 +374,26 @@ impl Compiled {
         direction: Direction,
         history: &[Turn],
     ) -> Result<String> {
-        let input = match (direction.source, direction.role) {
-            (Some(lang), Role::Unknown) => language_data(lang).0,
-            (Some(lang), Role::Outgoing) => mode
-                .source_name
-                .as_deref()
-                .unwrap_or_else(|| language_name(lang)),
-            (Some(lang), Role::Incoming) => mode
-                .target_name
-                .as_deref()
-                .unwrap_or_else(|| language_name(lang)),
-            (None, _) => "the input language",
+        // Role is relative to the user, not necessarily to the original mode order.
+        let name = |lang| {
+            let custom = if lang == mode.source {
+                mode.source_name.as_deref()
+            } else if lang == mode.target {
+                mode.target_name.as_deref()
+            } else if lang == mode.fallback {
+                mode.fallback_name.as_deref()
+            } else {
+                None
+            };
+            custom.unwrap_or_else(|| language_name(lang))
         };
-        let output = match direction.role {
-            Role::Outgoing => mode.target_name.as_deref(),
-            Role::Incoming => mode.source_name.as_deref(),
-            Role::Unknown => mode.fallback_name.as_deref(),
-        }
-        .unwrap_or_else(|| language_name(direction.target));
+        let input = direction.source.map_or("the input language", name);
+        let output = name(direction.target);
+        let default_language = if mode.fallback == direction.primary {
+            mode.fallback_name.as_deref().unwrap_or_else(|| name(direction.primary))
+        } else {
+            name(direction.primary)
+        };
         let mut result = String::with_capacity(self.template_len + text.len());
         let mut history_range = None;
         for part in &self.parts {
@@ -396,12 +401,7 @@ impl Compiled {
                 Part::Literal(text) => result.push_str(text),
                 Part::Input => xml(&mut result, input),
                 Part::Output => xml(&mut result, output),
-                Part::Fallback => xml(
-                    &mut result,
-                    mode.fallback_name
-                        .as_deref()
-                        .unwrap_or_else(|| language_name(mode.fallback)),
-                ),
+                Part::Fallback => xml(&mut result, default_language),
                 Part::Direction => {
                     xml(&mut result, input);
                     result.push_str(" to ");
@@ -514,6 +514,70 @@ mod tests {
     }
 
     #[test]
+    fn primary_and_partner_route_real_chat_inputs_in_every_mode() -> Result<()> {
+        let config = crate::upstream::current_defaults()?;
+        let settings = &config.quality;
+        for mode in &config.modes {
+            let outgoing = direction_with_options("你好", mode, Lang::Cmn, settings, false);
+            assert_eq!(outgoing.target, mode.target);
+            assert!(outgoing.role == Role::Outgoing);
+            let incoming = direction_with_options("Hello!", mode, Lang::Cmn, settings, false);
+            assert_eq!(incoming.target, Lang::Cmn);
+            assert!(incoming.role == Role::Incoming);
+        }
+        let mode = config.mode(9)?;
+        for (text, source) in [
+            ("今天开心吗ㅋㅋㅋ", Lang::Cmn),
+            ("Hello，你今天有空吗？", Lang::Cmn),
+            ("오늘 뭐해요ㅎㅎ", Lang::Kor),
+            ("I love you ❤️", Lang::Eng),
+            ("今日は元気ですか？", Lang::Jpn),
+        ] {
+            for primary in [Lang::Cmn, Lang::Kor, Lang::Eng] {
+                let expected = match (primary, source) {
+                    (Lang::Kor, Lang::Kor) => Lang::Cmn,
+                    (p, s) if p == s => Lang::Kor,
+                    _ => primary,
+                };
+                for enabled in [false, true] {
+                    let d = direction_with_options(text, mode, primary, settings, enabled);
+                    assert_eq!(d.source, Some(source), "{text}");
+                    assert_eq!(d.target, expected, "{text} / {primary:?}");
+                }
+            }
+        }
+        let unknown = direction_with_options("123!?", mode, Lang::Kor, settings, false);
+        assert_eq!(unknown.target, Lang::Kor);
+        assert!(unknown.role == Role::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_uses_actual_languages_and_keeps_the_selected_style() -> Result<()> {
+        let config = crate::upstream::current_defaults()?;
+        let compiled = Compiled::new(&PromptConfig {
+            template: "{input_lang}|{output_lang}|{default_lang}|{direction_role}|{style_instruction}|{original_text}".into(),
+            ..PromptConfig::default()
+        })?;
+        for (text, primary, expected) in [
+            ("Hello!", Lang::Cmn, "English|Chinese|Chinese|Counterpart to ME|"),
+            ("Hello!", Lang::Kor, "English|Korean|Korean|Counterpart to ME|"),
+            ("안녕하세요", Lang::Kor, "Korean|Chinese|Korean|ME to Counterpart|"),
+            ("你好", Lang::Kor, "Chinese|Korean|Korean|Counterpart to ME|"),
+            ("Hello!", Lang::Eng, "English|Korean|English|ME to Counterpart|"),
+        ] {
+            for (id, style) in [(8, "Plain"), (9, "Honorific")] {
+                let mode = config.mode(id)?;
+                let d = direction_with_options(text, mode, primary, &config.quality, false);
+                let rendered = compiled.render(text, mode, d, &[])?;
+                assert!(rendered.starts_with(expected), "{rendered}");
+                assert!(rendered.contains(style));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn compiled_prompt_preserves_bytes_and_reuses_history_without_rescanning() {
         let config = PromptConfig {
             template: concat!(
@@ -545,7 +609,7 @@ mod tests {
         );
         let mut expected = String::from(concat!(
             "{{input_lang}&lt;&amp;&gt;}|中&lt;&amp;&gt;|EN&lt;&amp;&gt;|",
-            "FR&lt;&amp;&gt;|中&lt;&amp;&gt; to EN&lt;&amp;&gt; conversation|",
+            "中&lt;&amp;&gt;|中&lt;&amp;&gt; to EN&lt;&amp;&gt; conversation|",
             ", Use A&lt;&amp;&gt; Language Style|ME to Counterpart|",
             "a\\&amp;&lt;b&gt;\\||x\\ y||yay\\?|"
         ));
@@ -563,6 +627,7 @@ mod tests {
                             source: Some(Lang::Cmn),
                             target: Lang::Eng,
                             role: Role::Outgoing,
+                            primary: Lang::Cmn,
                         },
                         &history,
                     )
@@ -589,13 +654,13 @@ mod tests {
                 Some(Lang::Eng),
                 Lang::Cmn,
                 Role::Incoming,
-                "EN&lt;&amp;&gt;|中&lt;&amp;&gt;|FR&lt;&amp;&gt;|Counterpart to ME||||text",
+                "EN&lt;&amp;&gt;|中&lt;&amp;&gt;|中&lt;&amp;&gt;|Counterpart to ME||||text",
             ),
             (
                 Some(Lang::Deu),
                 Lang::Fra,
-                Role::Unknown,
-                "de|FR&lt;&amp;&gt;|FR&lt;&amp;&gt;|Unknown||||text",
+                Role::Incoming,
+                "German|FR&lt;&amp;&gt;|FR&lt;&amp;&gt;|Counterpart to ME||||text",
             ),
             (
                 None,
@@ -612,7 +677,8 @@ mod tests {
                         Direction {
                             source,
                             target,
-                            role
+                            role,
+                            primary: target,
                         },
                         &[]
                     )

@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::{
     fs,
     io::{ErrorKind, Write},
+    ops::Range,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -50,7 +51,7 @@ impl Default for UndoSettings {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct File {
-    auto_detect: bool,
+    auto_detect: Option<toml::Spanned<bool>>,
     undo: UndoSettings,
     app: Vec<Rule>,
 }
@@ -80,21 +81,24 @@ impl Rules {
     }
 
     pub fn load(&self, path: &Path) -> Result<Self> {
-        let mut stage = "读取规则文件";
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                app_log!(debug, "输入框规则文件不存在，使用空文件默认设置");
+                String::new()
+            }
+            Err(e) => {
+                app_log!(debug, "输入框规则加载失败：阶段=读取规则文件，原规则保持不变");
+                return Err(e).with_context(|| format!("无法读取输入框规则：{}", path.display()));
+            }
+        };
+        self.parse(path, &text).map(|(rules, _)| rules)
+    }
+
+    fn parse(&self, path: &Path, text: &str) -> Result<(Self, Option<Range<usize>>)> {
+        let mut stage = "解析 TOML";
         let result = (|| {
-            let text = match fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    app_log!(debug, "输入框规则文件不存在，使用空文件默认设置");
-                    String::new()
-                }
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("无法读取输入框规则：{}", path.display()));
-                }
-            };
-            stage = "解析 TOML";
-            let file: File = toml::from_str(&text).map_err(|e| {
+            let file: File = toml::from_str(text).map_err(|e| {
                 let line = e.span().map_or(1, |s| {
                     text.as_bytes()[..s.start]
                         .iter()
@@ -136,15 +140,19 @@ impl Rules {
                     i + 1
                 );
             }
-            Ok(Self {
-                legacy: Arc::clone(&self.legacy),
-                custom: file.app,
-                auto_detect: file.auto_detect,
-                undo: file.undo,
-            })
+            let span = file.auto_detect.as_ref().map(toml::Spanned::span);
+            Ok((
+                Self {
+                    legacy: Arc::clone(&self.legacy),
+                    custom: file.app,
+                    auto_detect: file.auto_detect.is_some_and(toml::Spanned::into_inner),
+                    undo: file.undo,
+                },
+                span,
+            ))
         })();
         match &result {
-            Ok(rules) => app_log!(
+            Ok((rules, _)) => app_log!(
                 debug,
                 "输入框规则加载完成：自定义规则数={}，旧版授权数={}，自动识别={}，撤销={}，重做={}",
                 rules.custom.len(),
@@ -200,23 +208,63 @@ impl Rules {
     }
 }
 
-pub(crate) fn ensure_file(path: &Path) -> Result<()> {
-    match fs::File::create_new(path) {
-        Ok(mut file) => {
-            file.write_all(include_bytes!("../../input_boxes.example.toml"))
-                .map_err(|error| {
-                    app_log!(debug, "输入框规则模板写入失败：类别={:?}", error.kind());
-                    error
-                })?;
-            app_log!(debug, "输入框规则模板已创建");
+pub(crate) fn save_auto_detect(path: &Path, enabled: bool) -> Result<()> {
+    ensure_initial_input_file(path, enabled)?;
+    let mut text = fs::read_to_string(path)
+        .with_context(|| format!("无法读取输入框规则：{}", path.display()))?;
+    let rules = Rules::new(&[]);
+    let (current, span) = rules.parse(path, &text)?;
+    if let Some(span) = span {
+        if current.auto_detect == enabled {
+            return Ok(());
         }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists && path.is_file() => {
+        text.replace_range(span, if enabled { "true" } else { "false" });
+    } else {
+        let line_end = if text.find('\n').is_some_and(|i| text[..i].ends_with('\r')) {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        text.insert_str(0, &format!("auto_detect = {enabled}{line_end}"));
+    }
+    rules.parse(path, &text)?;
+    let mut scratch = tempfile::NamedTempFile::new_in(crate::config::base_dir(path))
+        .context("无法创建输入框配置的临时文件")?;
+    scratch
+        .write_all(text.as_bytes())
+        .context("写入输入框配置失败")?;
+    scratch.persist(path).context("保存输入框配置失败")?;
+    Ok(())
+}
+
+pub(crate) fn ensure_file(path: &Path) -> Result<()> {
+    ensure_initial_input_file(path, false)
+}
+
+pub(crate) fn ensure_initial_input_file(path: &Path, fresh: bool) -> Result<()> {
+    if path.is_file() {
+        app_log!(trace, "输入框规则文件已存在，保留原配置");
+        return Ok(());
+    }
+    let mut scratch = tempfile::NamedTempFile::new_in(crate::config::base_dir(path))
+        .context("无法创建输入框配置的临时文件")?;
+    let template = include_str!("../../input_boxes.example.toml");
+    let (_, span) = Rules::new(&[]).parse(path, template)?;
+    let span = span.context("输入框配置模板缺少 auto_detect")?;
+    write!(
+        scratch,
+        "{}{}{}",
+        &template[..span.start],
+        fresh,
+        &template[span.end..]
+    )
+    .context("写入输入框配置模板失败")?;
+    match scratch.persist_noclobber(path) {
+        Ok(_) => app_log!(debug, "输入框规则模板已创建"),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists && path.is_file() => {
             app_log!(trace, "输入框规则文件已存在，保留原配置");
         }
-        Err(e) => {
-            app_log!(debug, "输入框规则模板创建失败：类别={:?}", e.kind());
-            return Err(e).context("无法创建输入框配置");
-        }
+        Err(e) => return Err(e.error).context("无法创建输入框配置"),
     }
     Ok(())
 }
@@ -224,6 +272,90 @@ pub(crate) fn ensure_file(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fresh_installations_enable_detection_without_user_action() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input_boxes.toml");
+        let rules = Rules::new(&[]);
+        let app = r"C:\Apps\Editor.exe".encode_utf16().collect::<Vec<_>>();
+        ensure_initial_input_file(&path, true)?;
+        assert!(rules.load(&path)?.resolve(&app).is_ok());
+
+        for existing in ["auto_detect = false # 保留\n", "# 未设置\n"] {
+            fs::write(&path, existing)?;
+            ensure_initial_input_file(&path, true)?;
+            assert_eq!(fs::read_to_string(&path)?, existing);
+            assert!(rules.load(&path)?.resolve(&app).is_err());
+        }
+
+        fs::remove_file(&path)?;
+        assert!(rules.load(&path)?.resolve(&app).is_err());
+        ensure_initial_input_file(&path, false)?;
+        assert!(path.is_file());
+        assert!(rules.load(&path)?.resolve(&app).is_err());
+
+        fs::remove_file(&path)?;
+        save_auto_detect(&path, true)?;
+        assert!(rules.load(&path)?.resolve(&app).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn saving_auto_detect_preserves_policy_and_does_not_rewrite_invalid_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input_boxes.toml");
+        let denied = PathBuf::from(r"C:\Apps\Denied.exe");
+        let baseline = Rules::new(std::slice::from_ref(&denied));
+        let allowed = r"C:\Apps\Editor.exe".encode_utf16().collect::<Vec<_>>();
+        let denied = denied.as_os_str().encode_wide().collect::<Vec<_>>();
+        let unlisted = r"C:\Apps\Unlisted.exe".encode_utf16().collect::<Vec<_>>();
+        let body = concat!(
+            "# 用户规则\r\n",
+            "[undo]\r\nmax_history = 3\r\nredo_enabled = false\r\n",
+            "[[app]]\r\npath = 'C:\\Apps\\Editor.exe'\r\n",
+            "controls = ['document']\r\nautomation_id = 'editor'\r\n",
+            "[[app]]\r\npath = 'C:\\Apps\\Denied.exe'\r\ndeny = true\r\n",
+        );
+        for (source, enabled_text, disabled_text) in [
+            (
+                format!("'auto_detect' = false # 保留\r\n{body}"),
+                format!("'auto_detect' = true # 保留\r\n{body}"),
+                format!("'auto_detect' = false # 保留\r\n{body}"),
+            ),
+            (
+                body.to_owned(),
+                format!("auto_detect = true\r\n{body}"),
+                format!("auto_detect = false\r\n{body}"),
+            ),
+        ] {
+            fs::write(&path, source)?;
+            for (enabled, expected) in [(true, enabled_text), (false, disabled_text)] {
+                save_auto_detect(&path, enabled)?;
+                assert_eq!(fs::read_to_string(&path)?, expected);
+                let rules = baseline.load(&path)?;
+                assert_eq!(rules.auto_detect, enabled);
+                assert_eq!(rules.undo.max_history, 3);
+                assert!(!rules.undo.redo_enabled);
+                let rule = rules.resolve(&allowed).unwrap().unwrap();
+                assert_eq!(rule.controls, [Control::Document]);
+                assert_eq!(rule.automation_id.as_deref(), Some("editor"));
+                assert!(rules.resolve(&denied).is_err());
+                assert_eq!(rules.resolve(&unlisted).is_ok(), enabled);
+            }
+        }
+        for invalid in [
+            "auto_detect = 'true'\n",
+            "auto_detect = false\n[undo]\nmax_history = 0\n",
+            "auto_detect = false\n[[app]]\npath = 'relative.exe'\ncontrols = ['edit']\n",
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(save_auto_detect(&path, true).is_err());
+            assert_eq!(fs::read_to_string(&path)?, invalid);
+        }
+        Ok(())
+    }
+
     #[test]
     fn undo_limits_and_opt_out_are_checked_on_reload() -> Result<()> {
         let dir = tempfile::tempdir()?;

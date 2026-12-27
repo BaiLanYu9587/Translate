@@ -1,5 +1,5 @@
 use crate::{
-    api::{self, Provider},
+    api::{self, Provider, ProviderStatus},
     config::Config,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +20,7 @@ pub(crate) enum Kind {
 
 pub(crate) struct Snapshot {
     client: reqwest::Client,
-    providers: Vec<Provider>,
+    pub(crate) providers: Vec<Provider>,
     missing: Vec<String>,
     health_prompt: String,
     network_hosts: Vec<String>,
@@ -32,7 +32,7 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     pub(crate) fn new(
         config: &Config,
-        providers: &[Provider],
+        providers: Vec<Provider>,
         missing: Vec<String>,
     ) -> Result<Self> {
         let options = config.upstream.as_ref();
@@ -42,7 +42,7 @@ impl Snapshot {
                 config.proxy.as_deref(),
                 options,
             )?,
-            providers: providers.to_vec(),
+            providers,
             missing,
             health_prompt: options
                 .map_or("Hello, API check", |o| o.health_prompt.as_str())
@@ -62,8 +62,26 @@ impl Snapshot {
         (self.providers.len(), self.missing.len())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn print_model_status(&self) {
+        if self.providers.is_empty() && self.missing.is_empty() {
+            println!("模型：未配置提供商");
+        }
+        for provider in &self.providers {
+            println!("{}：{}", provider.name(), provider.status());
+        }
+        for name in &self.missing {
+            println!("{name}：{}", ProviderStatus::NotConfigured);
+        }
+    }
+
     pub(crate) fn require_provider(&self) -> Result<()> {
         if self.providers.is_empty() {
+            app_log!(
+                debug,
+                "API 请求无法发送：类别=未配置提供商，缺少密钥数量={}",
+                self.missing.len()
+            );
             bail!(
                 "没有配置可用的提供商。请在配置中设置 api_key，或使用 `key set <名称>` / 环境变量提供密钥。{}",
                 if self.missing.is_empty() {
@@ -134,13 +152,13 @@ impl Snapshot {
     ) -> Result<()> {
         app_log!(
             debug,
-            "诊断进入 API 检查阶段：可用提供商 {}，未启用 {}",
+            "诊断进入 API 检查阶段：已配置提供商 {}，未启用 {}",
             self.providers.len(),
             self.missing.len()
         );
         self.require_provider()?;
         for name in &self.missing {
-            emit(&format!("{name}：未配置密钥，未启用"), false);
+            emit(&format!("{name}：{}", ProviderStatus::NotConfigured), false);
         }
         let mut failures = 0;
         for (index, provider) in self.providers.iter().enumerate() {
@@ -174,7 +192,8 @@ impl Snapshot {
                         debug,
                         "API 诊断候选失败：序号={}，可重试类别={}，耗时 {} ms",
                         index + 1,
-                        err.is::<api::Retryable>(),
+                        err.downcast_ref::<api::RequestError>()
+                            .is_some_and(api::RequestError::retryable),
                         start.elapsed().as_millis()
                     );
                     emit(&format!("{}：{err:#}", provider.name()), true);
@@ -449,7 +468,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::api::{Protocol, ProviderConfig, tests::serve};
     use std::{
-        io::{BufRead, BufReader, Read},
+        io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
         sync::mpsc::{self, RecvTimeoutError},
         thread,
@@ -475,7 +494,7 @@ pub(crate) mod tests {
             .collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(Snapshot::new(
             &Config::default(),
-            &providers,
+            providers,
             Vec::new(),
         )?))
     }
@@ -623,6 +642,43 @@ pub(crate) mod tests {
             matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
         );
         server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn checks_update_shared_status_and_can_recover_without_reloading() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let provider = Provider::new(&service(url.clone(), "local"), None)?;
+        let snapshot = Snapshot::new(&Config::default(), vec![provider.clone()], vec![])?;
+        let worker = thread::spawn(move || -> Result<()> {
+            for status in [401, 503, 200] {
+                let mut stream = request(&listener)?;
+                let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            }
+            Ok(())
+        });
+        assert_eq!(provider.status(), ProviderStatus::Unverified);
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let (_cancel, receiver) = watch::channel(false);
+        let check = || runtime.block_on(snapshot.check(&receiver, &|_, _| {}));
+        assert!(check().is_err());
+        assert!(matches!(provider.status(), ProviderStatus::AuthRejected(_)));
+        assert!(check().is_err());
+        assert!(matches!(
+            provider.status(),
+            ProviderStatus::ServiceError(Some(_))
+        ));
+        check()?;
+        assert_eq!(provider.status(), ProviderStatus::Verified);
+        worker.join().unwrap()?;
+        let reloaded = Provider::new(&service(url, "local"), None)?;
+        assert_eq!(reloaded.status(), ProviderStatus::Unverified);
         Ok(())
     }
 

@@ -1,11 +1,11 @@
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Proxy, Url};
-use serde::{Deserialize, Serialize};
+use reqwest::{Client, Proxy, StatusCode, Url};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
@@ -26,11 +26,31 @@ pub(crate) struct ProviderConfig {
     pub protocol: Protocol,
     pub model: String,
     pub base_url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_api_key",
+        serialize_with = "serialize_api_key"
+    )]
     pub api_key: Option<String>,
     pub key_env: Option<String>,
     #[serde(default)]
     pub params: Map<String, Value>,
     pub credential_name: Option<String>,
+}
+
+fn deserialize_api_key<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|key| !key.trim().is_empty()))
+}
+
+fn serialize_api_key<S: Serializer>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(
+        value
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .unwrap_or_default(),
+    )
 }
 
 #[derive(Clone)]
@@ -47,6 +67,29 @@ struct ProviderSettings {
     headers: HeaderMap,
     requires_key: bool,
     has_key: bool,
+    status: Mutex<ProviderStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderStatus {
+    NotConfigured,
+    Unverified,
+    Verified,
+    AuthRejected(RequestError),
+    ServiceError(Option<RequestError>),
+}
+
+impl std::fmt::Display for ProviderStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured => f.write_str("未配置密钥；请在对应提供商设置 api_key"),
+            Self::Unverified => f.write_str("已配置，尚未验证；可运行 check"),
+            Self::Verified => f.write_str("已验证"),
+            Self::AuthRejected(error) => write!(f, "认证被拒绝（{error}）"),
+            Self::ServiceError(Some(error)) => write!(f, "服务异常（{error}）"),
+            Self::ServiceError(None) => f.write_str("服务异常；请检查服务返回格式或运行 check"),
+        }
+    }
 }
 
 pub(crate) fn client(
@@ -220,6 +263,11 @@ impl Provider {
                 headers,
                 requires_key: !loopback,
                 has_key: key.is_some(),
+                status: Mutex::new(if !loopback && key.is_none() {
+                    ProviderStatus::NotConfigured
+                } else {
+                    ProviderStatus::Unverified
+                }),
             }),
         })
     }
@@ -236,7 +284,30 @@ impl Provider {
         self.settings.requires_key
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn status(&self) -> ProviderStatus {
+        *self.settings.status.lock().unwrap()
+    }
+
     pub(crate) async fn complete(&self, client: &Client, prompt: &str) -> Result<String> {
+        let result = self.send(client, prompt).await;
+        *self.settings.status.lock().unwrap() = match &result {
+            Ok(_) => ProviderStatus::Verified,
+            Err(error) => match error.downcast_ref::<RequestError>().copied() {
+                Some(RequestError::MissingKey) => ProviderStatus::NotConfigured,
+                Some(
+                    error @ RequestError::Http {
+                        status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+                        ..
+                    },
+                ) => ProviderStatus::AuthRejected(error),
+                other => ProviderStatus::ServiceError(other),
+            },
+        };
+        result
+    }
+
+    async fn send(&self, client: &Client, prompt: &str) -> Result<String> {
         let started = log::log_enabled!(log::Level::Debug).then(Instant::now);
         app_log!(
             trace,
@@ -269,10 +340,29 @@ impl Provider {
             response.content_length(),
             started.map_or(0, |start| start.elapsed().as_millis())
         );
-        let mut bytes = response_buffer(response.status(), response.content_length())?;
+        if !response.status().is_success() {
+            let error = RequestError::Http {
+                status: response.status(),
+                loopback: !self.settings.requires_key,
+                has_key: self.settings.has_key,
+            };
+            app_log!(
+                debug,
+                "拒绝 HTTP 响应：状态={}，可重试={}",
+                response.status().as_u16(),
+                error.retryable()
+            );
+            return Err(error.into());
+        }
+        let length = response.content_length();
+        if length.is_some_and(|length| length > MAX_RESPONSE_BYTES) {
+            app_log!(debug, "拒绝服务响应：类别=声明大小超限");
+            bail!("翻译服务响应超过大小限制");
+        }
+        let mut bytes = Vec::with_capacity(length.unwrap_or(0) as usize);
         while let Some(chunk) = response.chunk().await.map_err(|_| {
             app_log!(debug, "读取服务响应失败：类别=响应体读取");
-            anyhow!("读取翻译服务响应失败")
+            RequestError::Read
         })? {
             if chunk.len() > MAX_RESPONSE_BYTES as usize - bytes.len() {
                 app_log!(debug, "拒绝服务响应：类别=实际大小超限");
@@ -294,7 +384,7 @@ impl Provider {
     fn body<'a>(&'a self, prompt: &'a str) -> Result<CompletionRequest<'a>> {
         if self.settings.requires_key && !self.settings.has_key {
             app_log!(debug, "请求在发送前中止：类别=缺少远程认证");
-            bail!("未配置 API 密钥，未向远程提供商发送文本");
+            return Err(RequestError::MissingKey.into());
         }
         let messages = [Message {
             role: "user",
@@ -346,33 +436,6 @@ impl Provider {
     }
 }
 
-fn response_buffer(status: reqwest::StatusCode, length: Option<u64>) -> Result<Vec<u8>> {
-    if !status.is_success() {
-        if status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error() {
-            app_log!(
-                debug,
-                "拒绝 HTTP 响应：状态={}，可重试=true",
-                status.as_u16()
-            );
-            return Err(anyhow!(Retryable(format!(
-                "翻译服务返回 HTTP {}",
-                status.as_u16()
-            ))));
-        }
-        app_log!(
-            debug,
-            "拒绝 HTTP 响应：状态={}，可重试=false",
-            status.as_u16()
-        );
-        bail!("翻译服务返回 HTTP {}", status.as_u16());
-    }
-    if length.is_some_and(|length| length > MAX_RESPONSE_BYTES) {
-        app_log!(debug, "拒绝服务响应：类别=声明大小超限");
-        bail!("翻译服务响应超过大小限制");
-    }
-    Ok(Vec::with_capacity(length.unwrap_or(0) as usize))
-}
-
 #[derive(Serialize)]
 #[serde(untagged)]
 enum CompletionRequest<'a> {
@@ -391,16 +454,71 @@ fn is_loopback(url: &Url) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-#[derive(Debug)]
-pub(crate) struct Retryable(String);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestError {
+    MissingKey,
+    Http {
+        status: StatusCode,
+        loopback: bool,
+        has_key: bool,
+    },
+    Timeout,
+    Connect,
+    Transport,
+    Read,
+}
 
-impl std::fmt::Display for Retryable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+impl RequestError {
+    pub(crate) fn retryable(&self) -> bool {
+        match self {
+            Self::Timeout | Self::Connect => true,
+            Self::Http { status, .. } => {
+                matches!(*status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+                    || status.is_server_error()
+            }
+            _ => false,
+        }
     }
 }
 
-impl std::error::Error for Retryable {}
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match *self {
+            Self::MissingKey => "未配置 API 密钥，未向远程提供商发送文本；请设置 api_key",
+            Self::Timeout => "翻译请求超时；请检查网络或代理、服务负载和超时设置",
+            Self::Connect => "无法连接翻译服务；请检查 base_url、网络或代理，本机服务请确认已启动",
+            Self::Transport => "翻译请求失败；请检查端点协议、网络和代理设置",
+            Self::Read => "读取翻译服务响应失败；请检查网络、代理和服务状态",
+            Self::Http { status, loopback, has_key } => {
+                write!(f, "翻译服务返回 HTTP {}：", status.as_u16())?;
+                match status {
+                    StatusCode::UNAUTHORIZED if loopback && !has_key =>
+                        "未向本机网关发送密钥；如网关要求鉴权，请设置对应提供商的 api_key，否则请检查网关的上游认证",
+                    StatusCode::UNAUTHORIZED if loopback =>
+                        "已向本机网关发送密钥；请核对对应提供商的 api_key 及网关使用的上游凭据",
+                    StatusCode::UNAUTHORIZED =>
+                        "服务拒绝认证；请检查对应提供商的 api_key（或环境变量、凭据）是否正确且有效",
+                    StatusCode::PAYMENT_REQUIRED =>
+                        "服务要求付费；请检查账号余额、账单和服务商限制",
+                    StatusCode::FORBIDDEN =>
+                        "访问被拒绝；请检查 API 密钥权限、账户及模型访问权限",
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY =>
+                        "请求参数被拒绝；请检查协议、模型和 params 设置",
+                    StatusCode::NOT_FOUND => "端点或模型不存在；请检查 base_url、协议和模型名称",
+                    StatusCode::PROXY_AUTHENTICATION_REQUIRED => "代理要求认证；请检查代理配置",
+                    StatusCode::REQUEST_TIMEOUT => "服务等待请求超时；请检查网络或稍后重试",
+                    StatusCode::TOO_MANY_REQUESTS => "请求受限；请检查配额、账单或降低请求频率",
+                    status if status.is_redirection() => "不跟随重定向；请将 base_url 指向实际 API 端点",
+                    status if status.is_server_error() => "服务或网关异常；请检查服务状态或稍后重试",
+                    _ => "请求未成功；请检查端点、协议和服务状态",
+                }
+            }
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for RequestError {}
 
 fn model_params(protocol: Protocol, params: &Map<String, Value>) -> Map<String, Value> {
     fn alias(params: &mut Map<String, Value>, legacy: &str, native: &str) {
@@ -447,16 +565,15 @@ fn model_params(protocol: Protocol, params: &Map<String, Value>) -> Map<String, 
 
 fn network_error(error: reqwest::Error) -> anyhow::Error {
     // reqwest 原始错误可能包含完整 URL；不把它加入错误链。
-    if error.is_timeout() {
-        app_log!(debug, "服务请求失败：类别=超时，可重试=true");
-        anyhow!(Retryable("翻译请求超时".into()))
+    let error = if error.is_timeout() {
+        RequestError::Timeout
     } else if error.is_connect() {
-        app_log!(debug, "服务请求失败：类别=连接，可重试=true");
-        anyhow!(Retryable("无法连接翻译服务".into()))
+        RequestError::Connect
     } else {
-        app_log!(debug, "服务请求失败：类别=其他传输或构造，可重试=false");
-        anyhow!("翻译请求失败")
-    }
+        RequestError::Transport
+    };
+    app_log!(debug, "服务请求失败：{error}，可重试={}", error.retryable());
+    error.into()
 }
 
 #[derive(Serialize)]
@@ -1016,7 +1133,7 @@ pub(crate) mod tests {
             assert_eq!(decoded.name, "custom-model-name");
             assert_eq!(decoded.credential_name.as_deref(), Some("shared-credential"));
             assert!(decoded.api_key.is_none());
-            assert!(!serialized.contains("api_key"));
+            assert!(serialized.lines().any(|line| line == "api_key = \"\""));
         }
     }
 
@@ -1043,6 +1160,109 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn loopback_401_distinguishes_absent_and_rejected_bearer_without_leaking_secrets() {
+        for key in [None, Some("private-test-key")] {
+            let (url, receiver, worker) = serve(401, "", "private-response-body".into());
+            let provider = Provider::new(&config(Protocol::OpenAi, &url), key).unwrap();
+            let error = provider
+                .complete(&test_client(), "private-user-text")
+                .await
+                .unwrap_err();
+            let typed = RequestError::Http {
+                status: StatusCode::UNAUTHORIZED,
+                loopback: true,
+                has_key: key.is_some(),
+            };
+            assert_eq!(error.downcast_ref::<RequestError>(), Some(&typed));
+            assert_eq!(provider.status(), ProviderStatus::AuthRejected(typed));
+            assert!(!typed.retryable());
+            let output = format!("{error:#}");
+            assert!(output.contains("HTTP 401"));
+            assert!(output.contains("api_key"));
+            assert!(output.contains(if key.is_some() {
+                "已向本机网关发送密钥"
+            } else {
+                "未向本机网关发送密钥"
+            }));
+            for private in [
+                "private-test-key",
+                "private-response-body",
+                "private-user-text",
+            ] {
+                assert!(!output.contains(private));
+            }
+            let request = receiver.recv().unwrap();
+            if let Some(key) = key {
+                assert!(
+                    request
+                        .headers
+                        .contains(&format!("authorization: bearer {key}\r\n"))
+                );
+            } else {
+                assert!(!request.headers.contains("authorization:"));
+            }
+            worker.join().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interrupted_response_is_a_safe_service_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nonly")
+                .unwrap();
+        });
+        let provider = Provider::new(&config(Protocol::OpenAi, &url), None).unwrap();
+        let error = provider
+            .complete(&test_client(), "private-user-text")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RequestError>(),
+            Some(&RequestError::Read)
+        );
+        assert_eq!(
+            provider.status(),
+            ProviderStatus::ServiceError(Some(RequestError::Read))
+        );
+        assert!(!format!("{error:#}").contains("private-user-text"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_guidance_covers_configuration_permissions_and_retryable_failures() {
+        for (status, retryable, guidance) in [
+            (400, false, "params"),
+            (401, false, "api_key"),
+            (402, false, "账单"),
+            (403, false, "权限"),
+            (404, false, "base_url"),
+            (407, false, "代理"),
+            (408, true, "超时"),
+            (422, false, "params"),
+            (429, true, "配额"),
+            (502, true, "网关"),
+            (307, false, "重定向"),
+        ] {
+            let error = RequestError::Http {
+                status: StatusCode::from_u16(status).unwrap(),
+                loopback: false,
+                has_key: true,
+            };
+            let output = error.to_string();
+            assert!(
+                output.contains(&format!("HTTP {status}")) && output.contains(guidance),
+                "{output}"
+            );
+            assert_eq!(error.retryable(), retryable, "{output}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn hosted_missing_key_is_rejected_before_network_access() {
         for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Gemini] {
             let provider =
@@ -1053,6 +1273,7 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("未配置 API 密钥"));
             assert!(!error.to_string().contains("private text"));
+            assert_eq!(provider.status(), ProviderStatus::NotConfigured);
             assert!(provider.requires_key());
         }
     }
@@ -1174,7 +1395,10 @@ pub(crate) mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(message, "翻译服务返回 HTTP 302");
+        assert!(message.contains("HTTP 302") && message.contains("base_url"));
+        for private in ["secret error body", "stolen", "test-secret"] {
+            assert!(!message.contains(private));
+        }
         receiver.recv().unwrap();
         worker.join().unwrap();
     }

@@ -2,7 +2,7 @@
 
 面向 Windows 10 / 11 x64 的 Rust 桌面翻译工具。**复制原文 → 聚焦目标输入框 → 连按三次空格**。译文自动复制到剪贴板；启用回填后，只有确认目标和替换范围时才写入输入框。
 
-- 内置 15 种翻译模式，默认中英双向，可在控制台输入模式编号切换。
+- 内置 15 种翻译模式，主语言默认中文。输入模式编号切换对方语言和风格，输入 `primary` 查看或切换主语言。
 - 支持 OpenAI 兼容接口、Anthropic 和 Gemini，可配置多个模型依次尝试。
 - 使用语言检测、会话上下文、内存与 SQLite 缓存，并对译文进行质量检查。
 - 支持安全回填，以及在原输入框撤销和重做本次翻译。
@@ -11,19 +11,15 @@
 
 从 [Releases](https://github.com/BaiLanYu9587/Translate/releases/latest) 的 **Assets** 下载 [`space-translate.exe`](https://github.com/BaiLanYu9587/Translate/releases/latest/download/space-translate.exe)。直接运行 EXE，无需解压或安装编译工具。
 
-把 EXE 放到可写的目录，并在该目录打开 PowerShell。以下以 Gemini 为例，按提示输入自己的 API 密钥：
+把 EXE 放到可写的目录并双击。首次启动会生成 `config.toml` 和 `input_boxes.toml`。如果还没配置模型，或配置有误，窗口会保留错误和操作提示：输入 `e` 打开配置，在 `[[providers]]` 中找到对应模型的 `api_key = ""`，把密钥填入引号，保存后输入 `r` 重载。使用默认 Gemini 时，找到 `name = "gemini_provider"` 的那段即可，不用改 API 地址。
 
-```powershell
-.\space-translate.exe init
-.\space-translate.exe key set gemini_provider
-.\space-translate.exe run
-```
+如不想把密钥写进文件，保持 `api_key` 为空，在 EXE 目录的 PowerShell 中运行 `.\space-translate.exe key set gemini_provider`，然后在程序中输入 `r`。密钥会存入 Windows 凭据管理器。
 
-复制一段文字，聚焦目标输入框，快速连按三次空格。翻译完成后，从剪贴板粘贴译文；如需自动回填，参见[输入框回填](#输入框回填)。纯空白或零宽不可见字符不会发送给模型。
+复制一段文字，聚焦目标输入框，快速连按三次空格。新安装默认尝试把译文填入空框或替换能确认的原文；不能安全替换时，按 `Ctrl+V` 粘贴译文。纯空白或零宽不可见字符不会发送给模型。
 
 ## 配置
 
-`init` 默认在当前目录创建 `config.toml` 和 `input_boxes.toml`，不覆盖已有文件。`config.toml` 包含模型、模式、提示词、热键、网络、日志和缓存设置；`input_boxes.toml` 只管回填授权和撤销。`edit` 或 `edit models` 都打开当前主配置，`settings` 可查看它的路径。保存后输入 `reload`。
+交互启动或运行 `init` 都会创建缺失的 `config.toml` 和 `input_boxes.toml`，不覆盖已有文件。`config.toml` 包含模型、模式、提示词、热键、网络、日志和缓存设置；`input_boxes.toml` 管回填授权和撤销。`edit` 或 `edit models` 都打开当前主配置，`settings` 可查看路径。保存后输入 `reload`。非交互启动遇到配置错误会返回失败退出码，不等待输入。
 
 已有的根目录 `config.toml` 优先使用。没有它时，程序也识别 `config/config.toml`；如果只有旧 YAML，会将主配置、模式和模型转换为同目录的 `config/config.toml`，原文件保留。也可手动转换到另一个文件：
 
@@ -33,6 +29,15 @@
 ```
 
 回填规则从主配置旁的 `input_boxes.toml` 读取。显式指定主配置时，后续命令继续使用同一个 `--config` 路径。
+
+### 主语言与翻译方向
+
+在控制台输入 `primary` 查看语言列表，输入 `primary ko` 或 `primary 韩语` 切换并保存，`primary zh` 切回中文。也可以在 `config.toml` 顶部（任何 `[表名]` 之前）设置 `primary_language = "zh"`，再输入 `r`。旧配置未填写时使用中文。
+
+- 主语言输入翻成对方语言；其他语言或无法确定语言的输入都以主语言为翻译目标，不用临时换模式。
+- 模式 9 保留敬语风格。主语言为中文时，中文译韩文，韩文、英文和日文译中文。主语言改为韩语时，韩文译中文，其他语言译韩文。
+- 如果主语言不在所选模式的原语言对中，用该模式的目标语言作对方语言。例如 `primary en` 配合模式 9 即英韩互译。自定义模式遵循同一规则；原来的 `fallback` 不再覆盖全局主语言。
+- 主语言切换后会使用对应的会话历史和缓存。中韩聊天里夹杂英文名称、缩写或 `ㅋㅋ` 等语气词时，按主体语言判断方向；明显错误的译文仍会被拒绝。
 
 ### 模型与思考参数
 
@@ -44,7 +49,7 @@ name = "openrouter"
 protocol = "openai"
 base_url = "https://openrouter.ai/api/v1"
 model = "google/gemini-2.5-flash"
-key_env = "OPENROUTER_API_KEY"
+api_key = ""
 
 [providers.params]
 reasoning = { enabled = false }
@@ -53,13 +58,17 @@ temperature = 0.2
 
 参数名称以实际服务商和模型为准。OpenAI 兼容接口可配置 `reasoning_effort` 或 `max_completion_tokens`；Gemini 原生协议可配置 `thinking_config = { thinking_budget = 0 }`；Anthropic 原生协议可配置 `thinking = { type = "disabled" }`。不要把不同协议的例子混在同一个模型里。程序管理模型名、消息和流式开关，其他支持的字段按模型发送。
 
-密钥推荐用 `key set <提供商名>` 保存到 Windows 凭据管理器，或用 `key_env` 引用环境变量。若配置了 `credential_name`，多个模型可共用该凭据。不要提交含明文密钥的文件。
+密钥填在同一段的 `api_key`；旧配置没有该行时，在 `[providers.params]` 之前补上。只填密钥原值，不加 `Bearer `。留空时先查可选的 `key_env` 环境变量，再查 `key set <提供商名>` 保存的 Windows 凭据。若配置了相同的 `credential_name`，模型会共用凭据；本地中转与官方接口应使用不同凭据。不要提交含明文密钥的文件。
+
+`base_url` 填服务商给出的 API 地址；例如 OpenAI 兼容基础地址 `https://api.example.com/v1` 会自动补 `/chat/completions`，提供完整接口地址时不重复拼接。如果地址指向本地中转，HTTP 401 时检查中转要求的客户端密钥及它的上游认证；模型名称不会决定请求发往哪家服务。
 
 `[prompt]` 的 `template` 必须保留 `{original_text}`；若需要上下文，也要保留 `{dialogue_history}`。`direction_detection` 默认关闭，开启后用于中日、中韩特殊语言对。控制台输入 `mode 9` 或 `9` 会即时切换并保存 `mode`。
 
 ## 输入框回填
 
-`edit inputs` 打开主配置旁的 `input_boxes.toml`（不存在时创建），`reload inputs` 单独重载，`status` 显示当前策略。加载错误时保留上一组有效规则。启用自动识别后，无需逐个添加软件；根据 Windows UI Automation 报告的焦点、控件类型、应用归属、密码及只读状态和定向写入能力判定。新建配置默认关闭自动识别。
+全新安装默认开启自动识别。已有 `input_boxes.toml` 不会被覆盖；旧配置缺少规则文件或从 YAML 迁移时，仍按原有授权范围回填。若显示「仅复制译文」，输入 `backfill on` 开启并保存自动识别；`backfill off` 关闭自动识别，显式白名单仍有效。禁用某个应用的规则始终优先。
+
+`edit inputs` 打开主配置旁的 `input_boxes.toml`，`reload inputs` 单独重载，`status` 显示目前的回填策略。加载错误时保留上一组有效规则。自动识别仍会检查焦点、控件类型、应用归属、密码及只读状态和定向写入能力。
 
 ```toml
 auto_detect = true
@@ -109,11 +118,13 @@ redo_enabled = true
 
 ## 流程、日志与排查
 
+翻译质量的通过条件由 `quality.translation_quality` 下的两个阈值表控制：`quality_score_thresholds.average` 是最低分（0–1），`quality_issue_count_thresholds.average` 是拒绝译文的问题数下限（正整数）。旧配置可保留 `poor`：分数不得高于 `average`，问题数不得低于 `average`。两个表中的其他字段会报错，不再静默忽略。
+
 - 核心按「语言检测 → 窗口历史与提示词 → 内存/SQLite 缓存 → 模型请求和退避 → 质量判断 → 复制译文并尝试安全回填」执行。质量检查使用语言组/语言对规则、译文长度、近似复述、重复、残留文字和标签；不合格时尝试下一个模型。
 - 剪贴板暂被占用时，后台最多等 2 秒；重新复制会取消旧译文。提交前限时确认旧剪贴板所有者仍有响应；若无响应，不清空剪贴板。退出不等待读取或翻译；若提交已经开始，会提示等待提交或恢复，这一步没有固定退出时限。清空后若取消或写入失败，会尝试恢复原文纯文本，不自动回填；无法恢复富文本、图片或其他格式。
 - 启动后直接列出全部翻译模式，`>` 标出当前模式。输入编号（例如 `8` 或 `9`）按回车切换。小窗口会精简提示，模式名称保留完整；窗口放不下时可向上滚动查看。连续切换时原位更新菜单；窗口尺寸变化、出现其他输出或无法核实菜单和输入行时，在下方重新显示，不清屏。
 - 自定义模式优先显示 `name`。内置模式仅修改提示词使用的英文名称或默认语言时，保留原有简称；自定义语言名称或风格则按配置显示。
-- 直接按回车或输入 `menu`、`modes` 可重看菜单。部分模型未启用时，菜单会提示数量，输入 `s` 查看详情。`e` 编辑主配置，`r` 重载配置，`?` 查看全部命令，`q` 退出。原有完整命令仍可用。
+- 直接按回车或输入 `menu`、`modes` 可重看菜单。菜单区分已配置与缺少密钥的模型；输入 `s` 查看最近的验证结果。已配置不代表 API 已通过验证。`e` 编辑主配置，`r` 重载配置，`?` 或 `？` 查看全部命令，`q` 退出。模式编号支持全角数字。
 - `edit` 打开当前 TOML 配置，保存后输入 `reload`。`check` 会发送测试请求，可能计入模型用量。执行 `clear cache`、`clear context` 或 `clear all` 时须另输 `y` 确认，回车或输入其他命令取消。
 - `check` 和 `network` 在后台运行，不占用翻译引擎；检查期间仍可切模式和退出。同一时间只运行一个诊断。诊断显示的主机名不写入日志。
 - 普通日志显示本地时间（毫秒）、级别、模块、函数和源码行号。同一次翻译、回填及之后的撤销和重做共用任务号，例如 `[T003]`。编号每次启动重新计数。输入 `s` 查看当前日志级别。

@@ -1,5 +1,7 @@
 # 模式 1：中英双向。运行 space-translate modes 查看其余内置模式。
 mode = 1
+# 全局主语言：主语言译为当前模式的另一种语言，其他或未知语言译为主语言。
+primary_language = "zh"
 max_text_chars = 500
 timeout_seconds = 18
 # 对中日/中韩语言对启用“跳过源语言提示”的方向判定；默认关闭。
@@ -29,15 +31,20 @@ cleanup_interval_hours = 1
 # 仅保留完整的最近连续轮次，不截断原文或译文。
 context_max_bytes = 0
 
-# 按配置顺序尝试可用的提供商。
+# 按配置顺序尝试可用的提供商。api_key 留空或仅含空白时视为未填写。
+# 密钥优先级：api_key > key_env 指定的环境变量 > Windows 凭据管理器（仅 Windows）。
+# key_env 可省略；如填写，请填写环境变量名而不是密钥。
+# 可运行 space-translate key set <提供商名称> 保存 Windows 凭据；credential_name 可让多个模型共用凭据，未指定时用 name。
+# api_key 以明文保存；请勿提交或分享含密钥的配置。可留空并使用环境变量或 Windows 凭据。
+# protocol 填接口类型（openai / anthropic / gemini）；model 填服务商的模型 ID。
+# base_url 填 API 根地址，省略时使用对应协议的官方地址。
+# 仅本机回环地址允许 HTTP；不要在 base_url 中写入账号、密钥、查询参数或片段。
 [[providers]]
 name = "openai"
 protocol = "openai"
 model = "gpt-4.1-mini"
+api_key = ""
 key_env = "OPENAI_API_KEY"
-# 也可直接填写密钥；api_key 优先于环境变量和 Windows 凭据。
-# api_key = "在这里填写 API 密钥"
-# OpenAI 兼容网关的 API 根地址：
 # base_url = "https://api.example.com/v1"
 # 支持的思考参数取决于模型和网关，只填写当前服务支持的字段。
 # [providers.params]
@@ -49,12 +56,14 @@ key_env = "OPENAI_API_KEY"
 # name = "anthropic"
 # protocol = "anthropic"
 # model = "claude-sonnet-4-6"
+# api_key = ""
 # key_env = "ANTHROPIC_API_KEY"
 
 # [[providers]]
 # name = "gemini"
 # protocol = "gemini"
 # model = "gemini-2.5-flash"
+# api_key = ""
 # key_env = "GEMINI_API_KEY"
 
 # 自定义提示词放在 [prompt] 的 template，须保留 {original_text}。

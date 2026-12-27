@@ -14,6 +14,8 @@ use whatlang::Lang;
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
     pub mode: u16,
+    #[serde(deserialize_with = "read_primary", serialize_with = "write_primary")]
+    pub primary_language: Lang,
     pub max_text_chars: usize,
     pub timeout_seconds: u64,
     pub direction_detection: bool,
@@ -39,6 +41,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mode: 1,
+            primary_language: Lang::Cmn,
             max_text_chars: 500,
             timeout_seconds: 18,
             direction_detection: false,
@@ -167,6 +170,54 @@ pub(crate) struct Mode {
     pub fallback_name: Option<String>,
 }
 
+impl Mode {
+    pub(crate) fn partner(&self, primary: Lang) -> Lang {
+        if self.target == primary {
+            self.source
+        } else {
+            self.target
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const PRIMARY_LANGUAGES: &[Lang] = &[
+    Lang::Cmn, Lang::Eng, Lang::Jpn, Lang::Kor, Lang::Deu, Lang::Fra, Lang::Ita, Lang::Spa,
+    Lang::Rus, Lang::Por, Lang::Ara, Lang::Vie, Lang::Tha, Lang::Khm,
+];
+
+pub(crate) fn language_label(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Cmn => "中文",
+        Lang::Eng => "英语",
+        Lang::Jpn => "日语",
+        Lang::Kor => "韩语",
+        Lang::Deu => "德语",
+        Lang::Fra => "法语",
+        Lang::Ita => "意大利语",
+        Lang::Spa => "西班牙语",
+        Lang::Rus => "俄语",
+        Lang::Por => "葡萄牙语",
+        Lang::Ara => "阿拉伯语",
+        Lang::Vie => "越南语",
+        Lang::Tha => "泰语",
+        Lang::Khm => "高棉语",
+        _ => lang.eng_name(),
+    }
+}
+
+pub(crate) fn parse_primary_language(name: &str) -> Result<Lang> {
+    upstream::language(name.trim()).map_err(|_| anyhow::anyhow!("不支持的主语言"))
+}
+
+fn read_primary<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Lang, D::Error> {
+    parse_primary_language(&String::deserialize(de)?).map_err(serde::de::Error::custom)
+}
+
+fn write_primary<S: serde::Serializer>(lang: &Lang, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(prompt::language_code(*lang))
+}
+
 fn read_lang<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Lang, D::Error> {
     let code = String::deserialize(de)?;
     Lang::from_code(&code).ok_or_else(|| serde::de::Error::custom(format!("未知语言代码：{code}")))
@@ -176,10 +227,10 @@ fn write_lang<S: serde::Serializer>(lang: &Lang, serializer: S) -> Result<S::Ok,
     serializer.serialize_str(lang.code())
 }
 
-fn built_in_modes() -> Vec<Mode> {
+pub(crate) const BUILT_IN_MODES: &[(Lang, &str, &str)] = {
     use Lang::*;
     const NATURAL: &str = "Natural";
-    [
+    &[
         (Eng, "中英互译", "Natural Internationalization"),
         (Jpn, "中日互译 · 常体", "Plain Language"),
         (Jpn, "中日互译 · 敬语", "Honorific Language"),
@@ -196,20 +247,24 @@ fn built_in_modes() -> Vec<Mode> {
         (Tha, "中泰互译", NATURAL),
         (Khm, "中高棉语互译", NATURAL),
     ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, (target, name, style))| Mode {
-        id: i as u16 + 1,
-        name: name.into(),
-        source: Cmn,
-        target,
-        fallback: Cmn,
-        style: style.into(),
-        source_name: None,
-        target_name: None,
-        fallback_name: None,
-    })
-    .collect()
+};
+
+fn built_in_modes() -> Vec<Mode> {
+    BUILT_IN_MODES
+        .iter()
+        .enumerate()
+        .map(|(i, &(target, name, style))| Mode {
+            id: i as u16 + 1,
+            name: name.into(),
+            source: Lang::Cmn,
+            target,
+            fallback: Lang::Cmn,
+            style: style.into(),
+            source_name: None,
+            target_name: None,
+            fallback_name: None,
+        })
+        .collect()
 }
 
 impl Config {
@@ -310,13 +365,6 @@ impl Config {
                 "提供商名称重复：{}",
                 provider.name
             );
-            if let Some(key) = &provider.api_key {
-                ensure!(
-                    !key.trim().is_empty(),
-                    "提供商 {} 的 api_key 不能为空",
-                    provider.name
-                );
-            }
             if let Some(var) = &provider.key_env {
                 ensure!(
                     !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
@@ -448,7 +496,21 @@ pub(crate) fn create(path: &Path, config: &Config) -> Result<bool> {
         .map_err(|_| anyhow::anyhow!("无法转换为 TOML；请检查配置值是否受 TOML 支持"))?;
     fs::create_dir_all(base_dir(path)).context("无法创建配置目录")?;
     let mut scratch = tempfile::NamedTempFile::new_in(base_dir(path))?;
-    scratch.write_all(b"# Models: [[providers]]; custom request parameters: [providers.params].\n")?;
+    scratch.write_all(
+        concat!(
+            "# primary_language 为全局主语言（默认 zh）。主语言译为当前模式的另一种语言，其他或未知语言译为主语言。\n",
+            "# 在每个 [[providers]] 中填写 api_key；留空或仅含空白时视为未填写。\n",
+            "# 密钥优先级：api_key > key_env 指定的环境变量 > Windows 凭据管理器（仅 Windows）。\n",
+            "# key_env 可省略；如填写，请填写环境变量名而不是密钥。\n",
+            "# 可运行 space-translate key set <提供商名称> 保存 Windows 凭据；credential_name 可让多个模型共用凭据，未指定时用 name。\n",
+            "# api_key 以明文保存；请勿提交或分享含密钥的配置。可留空并使用环境变量或 Windows 凭据。\n",
+            "# protocol 填接口类型（openai / anthropic / gemini）；model 填服务商的模型 ID。\n",
+            "# base_url 填 API 根地址（例如 https://api.example.com/v1），省略时使用对应协议的官方地址。\n",
+            "# 仅本机回环地址允许 HTTP；不要在 base_url 中写入账号、密钥、查询参数或片段。\n",
+            "# 自定义请求参数写在 [providers.params]，不要把 api_key 等提供商字段写到该表中。\n\n",
+        )
+        .as_bytes(),
+    )?;
     scratch.write_all(text.as_bytes()).context("写入配置失败")?;
     match scratch.persist_noclobber(path) {
         Ok(_) => Ok(true),
@@ -473,6 +535,15 @@ fn save_value(path: &Path, key: &str, value: impl std::fmt::Display) -> Result<(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn save_primary_language(path: &Path, primary: Lang) -> Result<()> {
+    save_value(
+        path,
+        "primary_language",
+        format_args!("\"{}\"", prompt::language_code(primary)),
+    )
+}
+
 #[cfg(windows)]
 pub(crate) fn save_mode(path: &Path, mode: u16) -> Result<()> {
     save_value(path, "mode", mode)
@@ -486,6 +557,51 @@ pub(crate) fn save_direction_detection(path: &Path, enabled: bool) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_language_accepts_aliases_and_serializes_short_codes() -> Result<()> {
+        for &lang in PRIMARY_LANGUAGES {
+            assert_eq!(parse_primary_language(language_label(lang))?, lang);
+            assert_eq!(parse_primary_language(prompt::language_code(lang))?, lang);
+        }
+        for alias in [" ko ", "KOR", "Korean", "韩语", "韩文"] {
+            let config: Config = toml::from_str(&format!("primary_language = '{alias}'"))?;
+            assert_eq!(config.primary_language, Lang::Kor);
+            assert_eq!(config.mode(9)?.partner(config.primary_language), Lang::Cmn);
+            assert!(toml::to_string(&config)?.contains("primary_language = \"ko\""));
+        }
+        for invalid in ["", "zz", "unknown"] {
+            assert!(parse_primary_language(invalid).is_err());
+            assert!(toml::from_str::<Config>(&format!("primary_language = '{invalid}'")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saving_primary_language_preserves_existing_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let old = "mode = 9 # 保留\n";
+        fs::write(&path, old)?;
+        let config = Config::load(&path)?;
+        assert_eq!(config.primary_language, Lang::Cmn);
+        assert_eq!(config.mode(9)?.partner(config.primary_language), Lang::Kor);
+        save_primary_language(&path, Lang::Kor)?;
+        assert_eq!(Config::load(&path)?.primary_language, Lang::Kor);
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            format!("primary_language = \"ko\"\n{old}")
+        );
+
+        let rest = " # 保留\r\n[[providers]]\r\napi_key = 'test-only'\r\n";
+        fs::write(&path, format!("primary_language = 'Korean'{rest}"))?;
+        save_primary_language(&path, Lang::Eng)?;
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            format!("primary_language = \"en\"{rest}")
+        );
+        Ok(())
+    }
 
     #[test]
     fn custom_mode_can_choose_a_fallback_language() -> Result<()> {
@@ -507,18 +623,46 @@ mod tests {
     }
 
     #[test]
-    fn generated_config_defaults_to_copy_only_and_requires_full_exe_paths() -> Result<()> {
+    fn generated_config_has_no_legacy_grants_and_requires_full_exe_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         let trusted = dir.path().join("Trusted Editor.EXE");
         assert!(init(&path)?);
-        let initial = fs::read(&path)?;
+        let initial = fs::read_to_string(&path)?;
         assert!(!init(&path)?);
-        assert_eq!(fs::read(&path)?, initial);
+        assert_eq!(fs::read_to_string(&path)?, initial);
+        for instruction in [
+            "api_key > key_env",
+            "Windows 凭据管理器",
+            "space-translate key set",
+            "明文",
+            "protocol",
+            "model",
+            "base_url",
+            "[providers.params]",
+        ] {
+            assert!(
+                initial
+                    .lines()
+                    .any(|line| line.starts_with('#') && line.contains(instruction))
+            );
+        }
         let config = Config::load(&path)?;
         assert!(config.hotkey.auto_replace_apps.is_empty());
         assert_eq!(config.modes.len(), 15);
         assert_eq!(config.providers[0].name, "gemini_provider");
+        assert!(
+            config
+                .providers
+                .iter()
+                .all(|provider| provider.api_key.is_none())
+        );
+        let providers = initial.split("\n[[providers]]\n").skip(1).collect::<Vec<_>>();
+        assert_eq!(providers.len(), config.providers.len());
+        for provider in providers {
+            let fields = provider.split("\n[providers.params").next().unwrap();
+            assert!(fields.lines().any(|line| line == r#"api_key = """#));
+        }
         assert!(!path.with_extension("yaml").exists());
         let save = |entry: &Path| -> Result<()> {
             let entry = toml::Value::String(entry.to_string_lossy().into_owned());
@@ -534,6 +678,63 @@ mod tests {
             save(&invalid)?;
             let error = Config::load(&path).err().expect("unsupported path must be rejected");
             assert!(format!("{error:#}").contains("auto_replace_apps"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migration_keeps_populated_keys_and_leaves_blank_keys_available_for_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let legacy = path.with_extension("yaml");
+        fs::write(&legacy, "{}\n")?;
+        fs::write(dir.path().join("mode_config.yaml"), "{}\n")?;
+        let models = concat!(
+            "blank_provider:\n",
+            "  api_mode: openai\n",
+            "  api_key: '  '\n",
+            "  key_env: TEST_API_KEY\n",
+            "  credential_name: shared\n",
+            "  models:\n",
+            "    - model_id: first\n",
+            "      params: {seed: 42}\n",
+            "keyed_provider:\n",
+            "  api_mode: openai\n",
+            "  api_key: test-inline-key\n",
+            "  models:\n",
+            "    - model_id: second\n",
+        );
+        let models_path = dir.path().join("models.yaml");
+        fs::write(&models_path, models)?;
+
+        assert!(init_default(&path)?);
+        let initial = fs::read_to_string(&path)?;
+        assert!(initial.lines().any(|line| line == r#"api_key = """#));
+        assert!(!init_default(&path)?);
+        assert!(upstream::migrate(&legacy, &path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, initial);
+        assert_eq!(fs::read_to_string(&legacy)?, "{}\n");
+        assert_eq!(fs::read_to_string(&models_path)?, models);
+
+        let whitespace = initial.replacen(r#"api_key = """#, r#"api_key = "  ""#, 1);
+        for text in [&initial, &whitespace] {
+            fs::write(&path, text)?;
+            let config = Config::load(&path)?;
+            let blank = config
+                .providers
+                .iter()
+                .find(|provider| provider.name == "blank_provider")
+                .unwrap();
+            let keyed = config
+                .providers
+                .iter()
+                .find(|provider| provider.name == "keyed_provider")
+                .unwrap();
+            assert!(blank.api_key.is_none());
+            assert_eq!(blank.key_env.as_deref(), Some("TEST_API_KEY"));
+            assert_eq!(blank.credential_name.as_deref(), Some("shared"));
+            assert_eq!(blank.params["seed"], 42);
+            assert_eq!(keyed.api_key.as_deref(), Some("test-inline-key"));
         }
         Ok(())
     }
@@ -568,6 +769,30 @@ mod tests {
             fs::write(&path, format!("[prompt]\ntemplate = '{template}'\n"))?;
             let report = Config::load(&path).err().expect("应拒绝无效模板");
             assert!(format!("{report:#}").contains(error));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn toml_thresholds_reject_typos_and_inverted_bounds_without_echoing_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let valid = concat!(
+            "[quality.translation_quality.quality_score_thresholds]\n",
+            "average = 0.85\npoor = 0.6\n",
+            "[quality.translation_quality.quality_issue_count_thresholds]\n",
+            "average = 1\npoor = 2\n",
+        );
+        fs::write(&path, valid)?;
+        Config::load(&path)?;
+        for invalid in [
+            valid.replace("poor = 0.6", "poor = 0.9"),
+            valid.replace("poor = 2", "poor = 0"),
+            valid.replace("average = 1", "avreage = 'private-test-value'"),
+        ] {
+            fs::write(&path, invalid)?;
+            let error = Config::load(&path).err().expect("应拒绝不合法的翻译质量阈值");
+            assert!(!format!("{error:#}").contains("private-test-value"));
         }
         Ok(())
     }

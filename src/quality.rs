@@ -75,6 +75,8 @@ struct Quality {
     penalties: Penalties,
 }
 
+const DEFAULT_NON_TARGET_RATIO: f64 = 0.2;
+
 impl Default for Quality {
     fn default() -> Self {
         Self {
@@ -92,7 +94,7 @@ impl Default for Quality {
             word_repetition_min_count: 3,
             repetition_ngram_sizes: vec![3, 4, 5],
             source_char_ratio_threshold: 0.05,
-            non_target_char_ratio_threshold: 0.2,
+            non_target_char_ratio_threshold: DEFAULT_NON_TARGET_RATIO,
             penalties: Penalties::default(),
         }
     }
@@ -228,6 +230,20 @@ fn mapping<'a>(root: &'a Value, key: &str) -> Result<Option<&'a serde_yaml::Mapp
         .transpose()
 }
 
+// Legacy poor bounds are validated at load time; only average controls acceptance.
+fn legacy_poor<'a>(quality: &'a Value, key: &str) -> Result<Option<&'a Value>> {
+    let Some(bounds) = mapping(quality, key)? else {
+        return Ok(None);
+    };
+    ensure!(
+        bounds
+            .keys()
+            .all(|k| matches!(k.as_str(), Some("average" | "poor"))),
+        "{key} 仅支持 average 和 poor"
+    );
+    Ok(bounds.get("poor"))
+}
+
 impl Settings {
     pub(crate) fn from_yaml(main: &Value, modes: &Value) -> Result<Self> {
         ensure!(
@@ -237,6 +253,24 @@ impl Settings {
         let mut policy = Policy::default();
         policy.detection = decode(main, "language_detection")?;
         policy.quality = decode(main, "translation_quality")?;
+        if let Some(quality) = main.get("translation_quality") {
+            if let Some(poor) = legacy_poor(quality, "quality_score_thresholds")? {
+                let average = policy.quality.quality_score_thresholds.average;
+                ensure!(
+                    poor.as_f64().is_some_and(|v| unit(v) && v <= average),
+                    "quality_score_thresholds.poor 必须在 0 到 1 之间且不大于 average"
+                );
+            }
+            if let Some(poor) = legacy_poor(quality, "quality_issue_count_thresholds")? {
+                let average = policy.quality.quality_issue_count_thresholds.average;
+                ensure!(
+                    poor.as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .is_some_and(|v| v > 0 && v >= average),
+                    "quality_issue_count_thresholds.poor 必须是正整数且不小于 average"
+                );
+            }
+        }
         if let Some(v) = main.get("short_text_threshold") {
             policy.short_text_threshold = v
                 .as_u64()
@@ -366,7 +400,7 @@ impl Settings {
     }
 
     fn detect_with_hint(&self, text: &str, source: Option<Lang>) -> Option<Lang> {
-        let text = text.trim();
+        let text = without_chat_suffix(text.trim());
         if !text.chars().any(char::is_alphabetic) {
             app_log!(trace, "语言检测无结果：类别=无字母文字");
             return None;
@@ -574,10 +608,6 @@ impl Settings {
             return Ok(());
         }
         ensure!(source != output || from == Some(to), "译文重复了原文");
-        ensure!(
-            !source.chars().any(char::is_alphabetic) || output.chars().any(char::is_alphabetic),
-            "译文缺少文字"
-        );
         let p = self.policy();
         let q = &p.quality;
         let rule = p.rule(from, to);
@@ -592,14 +622,20 @@ impl Settings {
             issues.push("无效标签");
             score *= q.penalties.invalid_tags;
         }
-        // A dominant incompatible script is a protocol failure, not just a soft penalty.
-        if let Some(script) = whatlang::detect_script(output) {
+        // Keep the full output for length, similarity and repetition checks.
+        let evidence = language_evidence(output, to);
+        let evidence = evidence.as_ref();
+        ensure!(
+            !source.chars().any(char::is_alphabetic) || evidence.chars().any(char::is_alphabetic),
+            "译文缺少文字"
+        );
+        if let Some(script) = whatlang::detect_script(evidence) {
             ensure!(
                 script.langs().contains(&to) || script == Script::Mandarin && to == Lang::Jpn,
                 "译文不是目标文字"
             );
-            if output_len >= 24
-                && let Some(info) = whatlang::detect(output).filter(|i| i.is_reliable())
+            if evidence.chars().count() >= 24
+                && let Some(info) = whatlang::detect(evidence).filter(|i| i.is_reliable())
             {
                 ensure!(
                     info.lang() == to || script == Script::Mandarin && to == Lang::Jpn,
@@ -621,17 +657,17 @@ impl Settings {
             issues.push("相似度过高或翻译工作量不足");
             score *= 0.7;
         }
-        let alphabetic = output.chars().filter(|c| c.is_alphabetic()).count();
+        let alphabetic = evidence.chars().filter(|c| c.is_alphabetic()).count();
         if alphabetic > 0
             && let Some(feature) = p.features.iter().find(|feature| feature.lang == to)
         {
             let target_chars = feature
                 .main
-                .find_iter(output)
+                .find_iter(evidence)
                 .map(|m| m.as_str().chars().filter(|c| c.is_alphabetic()).count())
                 .sum::<usize>()
                 + if to == Lang::Jpn {
-                    output
+                    evidence
                         .chars()
                         .filter(|c| {
                             matches!(
@@ -650,7 +686,7 @@ impl Settings {
                 .map_or(0, |feature| {
                     feature
                         .main
-                        .find_iter(output)
+                        .find_iter(evidence)
                         .map(|m| m.as_str().chars().filter(|c| c.is_alphabetic()).count())
                         .sum()
                 });
@@ -658,7 +694,11 @@ impl Settings {
                 alphabetic.saturating_sub(target_chars.saturating_add(source_chars)) as f64
                     / alphabetic as f64;
             ensure!(
-                non_target_ratio <= q.non_target_char_ratio_threshold,
+                non_target_ratio <= q.non_target_char_ratio_threshold
+                    || (q.non_target_char_ratio_threshold >= DEFAULT_NON_TARGET_RATIO
+                        && target_chars > alphabetic / 2
+                        && matches!(to, Lang::Cmn | Lang::Kor | Lang::Jpn)
+                        && evidence.bytes().any(|b| b.is_ascii_alphabetic())),
                 "译文包含过多非目标文字"
             );
         }
@@ -679,10 +719,10 @@ impl Settings {
                 if let Some(feature) = p.features.iter().find(|f| f.lang == lang) {
                     // Shared alphabets cannot distinguish residue (e.g. English from French).
                     let target = p.features.iter().find(|f| f.lang == to);
-                    let residue: usize = if feature.matches(output) {
+                    let residue: usize = if feature.matches(evidence) {
                         feature
                             .main
-                            .find_iter(output)
+                            .find_iter(evidence)
                             .filter(|m| target.is_none_or(|t| !t.main.is_match(m.as_str())))
                             .map(|m| m.as_str().chars().count())
                             .sum()
@@ -1200,6 +1240,34 @@ fn invariant_identifier(text: &str) -> bool {
             || text.chars().all(|c| !c.is_ascii_lowercase())
             || text.chars().skip(1).any(|c| c.is_ascii_uppercase()))
 }
+// Trailing laughter and tears aren't Korean words. Keep syllables and standalone chat.
+fn without_chat_suffix(text: &str) -> &str {
+    let tone = |c| matches!(c, 'ㅋ' | 'ㅎ' | 'ㅠ' | 'ㅜ' | 'ㄷ' | 'ㄱ' | 'ᄏ' | 'ᄒ');
+    let body = text.trim_end_matches(|c: char| !c.is_alphabetic() || tone(c));
+    if !body.is_empty() && text[body.len()..].contains(tone) {
+        body
+    } else {
+        text
+    }
+}
+
+fn language_evidence(output: &str, to: Lang) -> std::borrow::Cow<'_, str> {
+    let text = without_chat_suffix(output);
+    // A single name or acronym can be longer than an entire CJK chat reply.
+    if matches!(to, Lang::Cmn | Lang::Kor | Lang::Jpn)
+        && text.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+        && text.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        static NAME: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?-u:\b[A-Z][a-zA-Z0-9]*\b)").expect("static pattern"));
+        // Never erase a whole foreign sentence in title case or all caps.
+        if NAME.find_iter(text).nth(2).is_none() {
+            return NAME.replace_all(text, " ");
+        }
+    }
+    text.into()
+}
+
 fn short_language(text: &str) -> Option<Lang> {
     let word = text
         .trim_matches(|c: char| !c.is_alphabetic())
@@ -1213,6 +1281,21 @@ fn short_language(text: &str) -> Option<Lang> {
         "hola" | "gracias" | "buenos días" => Some(Lang::Spa),
         "obrigado" | "obrigada" => Some(Lang::Por),
         "ciao" | "grazie" => Some(Lang::Ita),
+        _ if word.is_ascii()
+            && word
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|w| {
+                    matches!(
+                        *w,
+                        "i" | "you" | "we" | "they" | "the" | "this" | "that" | "what" | "how"
+                            | "are" | "is" | "can" | "do" | "will" | "your" | "my" | "please"
+                    )
+                })
+                .nth(1)
+                .is_some() =>
+        {
+            Some(Lang::Eng)
+        }
         _ => None,
     }
 }
@@ -1336,6 +1419,41 @@ mod tests {
         assert_eq!(s.detect("123!?", Lang::Cmn), None);
     }
 
+    #[test]
+    fn chat_detection_uses_words_not_tone_or_mode() {
+        let s = Settings::default();
+        for (text, expected) in [
+            ("今天开心吗ㅋㅋㅋ", Lang::Cmn),
+            ("Hello，你今天有空吗？", Lang::Cmn),
+            ("오늘 뭐해요ㅎㅎ", Lang::Kor),
+            ("你好 오늘 뭐해요", Lang::Kor),
+            ("I love you ❤️", Lang::Eng),
+            ("Are you free tonight?", Lang::Eng),
+            ("今日は元気ですか？", Lang::Jpn),
+        ] {
+            assert_eq!(s.detect_without_hint(text), Some(expected), "{text}");
+            assert_eq!(s.detect(text, Lang::Kor), Some(expected), "{text}");
+        }
+        for text in ["สวัสดี", "Привет!"] {
+            assert_ne!(s.detect(text, Lang::Cmn), Some(Lang::Cmn));
+        }
+    }
+
+    #[test]
+    fn mixed_replies_need_real_target_words() {
+        let s = Settings::default();
+        for output in ["你好ㅋㅋㅋㅋ！", "John，晚上好", "用API吧", "这个app挺好用"] {
+            s.assess("오늘 뭐해요", output, Some(Lang::Kor), Lang::Cmn, false)
+                .unwrap();
+        }
+        for output in ["오늘 뭐해요ㅎㅎ", "I am fine 你", "YES I AM FINE 好", "Привет"] {
+            assert!(
+                s.assess("오늘 뭐해요", output, Some(Lang::Kor), Lang::Cmn, false)
+                    .is_err(),
+                "{output}"
+            );
+        }
+    }
     #[test]
     fn mixed_cjk_does_not_promote_a_single_non_han_character() {
         let s = Settings::default();
@@ -1602,6 +1720,35 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn legacy_quality_bounds_are_optional_and_checked_without_echoing_input() {
+        let modes = serde_yaml::from_str("{}").unwrap();
+        let load = |thresholds: &str| {
+            let main = format!("translation_quality: {{{thresholds}}}");
+            Settings::from_yaml(&serde_yaml::from_str(&main).unwrap(), &modes)
+        };
+        for thresholds in [
+            "quality_score_thresholds: {average: 0.4}, quality_issue_count_thresholds: {average: 3}",
+            "quality_score_thresholds: {poor: 0.4, average: 0.4}",
+            "quality_issue_count_thresholds: {poor: 3, average: 2}",
+        ] {
+            load(thresholds).unwrap();
+        }
+        for (key, bounds) in [
+            ("quality_score_thresholds", "poor: -0.1"),
+            ("quality_score_thresholds", "poor: .nan"),
+            ("quality_score_thresholds", "poor: null"),
+            ("quality_score_thresholds", "typo: private_value"),
+            ("quality_issue_count_thresholds", "poor: 1, average: 2"),
+            ("quality_issue_count_thresholds", "poor: private_value"),
+            ("quality_issue_count_thresholds", "typo: private_value"),
+        ] {
+            let error = load(&format!("{key}: {{{bounds}}}")).unwrap_err().to_string();
+            assert!(error.contains(key));
+            assert!(!error.contains("private_value"));
         }
     }
 

@@ -17,8 +17,6 @@ mod upstream;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::Config;
-#[cfg(windows)]
-use console::run;
 use engine::Engine;
 use std::{
     io::{self, IsTerminal, Read},
@@ -120,27 +118,19 @@ fn start(args: Args) -> Result<()> {
     }
     let uses_default = args.config.is_none();
     let mut path = args.config.unwrap_or_else(config::default_path);
-    let init = if uses_default {
-        config::init_default
-    } else {
-        config::init
-    };
-    let created = match init(&path) {
-        Err(err)
-            if uses_default
-                && err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied) =>
-        {
-            app_log!(warn, "默认配置目录不可写，改用用户配置目录。");
-            path = config::fallback_path()?;
-            config::init_default(&path)?
-        }
-        result => result?,
-    };
-    if matches!(command, Command::Init) {
-        #[cfg(windows)]
-        desktop::ensure_input_file(&path.with_file_name("input_boxes.toml"))?;
+    #[cfg(windows)]
+    if matches!(command, Command::Run) {
+        return console::run(path, |path| {
+            if init_config(path, uses_default, true)? {
+                eprintln!("已生成配置：{}", path.display());
+            }
+            build_engine(Config::load(path)?, path, true)
+        });
+    }
+
+    let initialize = matches!(command, Command::Init);
+    let created = init_config(&mut path, uses_default, initialize)?;
+    if initialize {
         println!(
             "{}：{}",
             if created {
@@ -169,36 +159,29 @@ fn start(args: Args) -> Result<()> {
         }
     }
     if matches!(command, Command::Modes) {
-        print_modes(
-            config
-                .modes
-                .iter()
-                .map(|mode| (mode.id, mode.name.as_str())),
-            config.mode,
-        );
+        print_modes(&config);
         return Ok(());
     }
-    let dir = config::base_dir(&path);
-    let log_path = config.log_path(dir);
     if let Command::Logs { lines } = command {
-        return show_logs(&log_path, lines);
+        return show_logs(&config.log_path(config::base_dir(&path)), lines);
     }
-    logging::initialize(
-        &log_path,
-        &config.logging,
+    let mut engine = build_engine(
+        config,
+        &path,
         !matches!(command, Command::Translate { .. }),
     )?;
-    for warning in &config.warnings {
-        app_log!(warn, "{warning}");
-    }
-    let mut engine = Engine::new(config, dir)?;
     let _task = matches!(
         command,
         Command::Check | Command::Network | Command::Translate { .. }
     )
     .then(|| logging::Task::new().enter());
     match command {
-        Command::Run => run(engine, path),
+        #[cfg(not(windows))]
+        Command::Run => {
+            anyhow::bail!("全局空格键监听仅支持 Windows，请使用 `translate` 进行命令行翻译。")
+        }
+        #[cfg(windows)]
+        Command::Run => unreachable!(),
         Command::Check => engine.check(),
         Command::Network => {
             engine.network_diagnostics();
@@ -224,6 +207,44 @@ fn start(args: Args) -> Result<()> {
     }
 }
 
+fn init_config(path: &mut PathBuf, uses_default: bool, ensure_inputs: bool) -> Result<bool> {
+    let init = if uses_default {
+        config::init_default
+    } else {
+        config::init
+    };
+    let created = match init(path) {
+        Err(err)
+            if uses_default
+                && err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            app_log!(warn, "默认配置目录不可写，改用用户配置目录。");
+            *path = config::fallback_path()?;
+            config::init_default(path)?
+        }
+        result => result?,
+    };
+    if created || ensure_inputs {
+        #[cfg(windows)]
+        desktop::ensure_initial_input_file(
+            &path.with_file_name("input_boxes.toml"),
+            created && !path.with_extension("yaml").is_file(),
+        )?;
+    }
+    Ok(created)
+}
+
+fn build_engine(config: Config, path: &Path, console_logging: bool) -> Result<Engine> {
+    let dir = config::base_dir(path);
+    logging::initialize(&config.log_path(dir), &config.logging, console_logging)?;
+    for warning in &config.warnings {
+        app_log!(warn, "{warning}");
+    }
+    Engine::new(config, dir)
+}
+
 fn read_stdin() -> Result<String> {
     const MAX_BYTES: u64 = 80_000;
     let mut text = Vec::new();
@@ -236,11 +257,37 @@ fn read_stdin() -> Result<String> {
     String::from_utf8(text).context("标准输入须为 UTF-8 文本")
 }
 
-fn print_modes<'a>(modes: impl IntoIterator<Item = (u16, &'a str)>, current: u16) {
-    for (id, name) in modes {
+fn mode_label(mode: &config::Mode, primary: whatlang::Lang) -> String {
+    if primary != mode.source
+        && let Some(&(target, label, _)) = config::BUILT_IN_MODES.get(usize::from(mode.id) - 1)
+        && mode.source == whatlang::Lang::Cmn
+        && target == mode.target
+        && mode.name == label
+    {
+        let style = label.split_once('·').map_or("", |(_, style)| style.trim());
+        let mut name = format!(
+            "{}↔{}",
+            config::language_label(primary),
+            config::language_label(mode.partner(primary))
+        );
+        if !style.is_empty() {
+            name.push_str(" · ");
+            name.push_str(style);
+        }
+        name
+    } else {
+        mode.name.replace(char::is_control, " ")
+    }
+}
+
+fn print_modes(config: &Config) {
+    println!("主语言：{}", config::language_label(config.primary_language));
+    for mode in &config.modes {
         println!(
-            "{id:>3} {name}{}",
-            if id == current { "（当前）" } else { "" }
+            "{:>3} {}{}",
+            mode.id,
+            mode_label(mode, config.primary_language),
+            if mode.id == config.mode { "（当前）" } else { "" }
         );
     }
 }
@@ -326,9 +373,4 @@ fn credential_target(action: &KeyAction, config: &Config) -> Result<(String, Str
             .clone()
             .unwrap_or_else(|| entry.name.clone()),
     ))
-}
-
-#[cfg(not(windows))]
-fn run(_engine: Engine, _path: PathBuf) -> Result<()> {
-    anyhow::bail!("全局空格键监听仅支持 Windows，请使用 `translate` 进行命令行翻译。")
 }

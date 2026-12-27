@@ -2,28 +2,53 @@ mod screen;
 
 use crate::{
     ClearTarget, clear,
-    config::{self, Config},
+    config::{self, Config, language_label},
     desktop,
     diagnostics::{self, Kind},
     engine::Engine,
-    logging, show_logs,
+    logging, prompt, show_logs,
 };
 use anyhow::{Context, Result, bail, ensure};
 use screen::{Frame, Layout};
 use std::fmt::Write as _;
 use std::{
+    borrow::Cow,
     io::{self, BufRead, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, RwLock, TryLockError,
         atomic::{AtomicU16, Ordering},
     },
 };
+use whatlang::Lang;
 
-pub(super) fn run(engine: Engine, path: PathBuf) -> Result<()> {
-    engine.require_provider()?;
+pub(super) fn run(
+    mut path: PathBuf,
+    mut load: impl FnMut(&mut PathBuf) -> Result<Engine>,
+) -> Result<()> {
+    let mut session = loop {
+        match load(&mut path).and_then(|engine| {
+            engine.require_provider()?;
+            Session::new(engine, path.clone())
+        }) {
+            Ok(session) => break session,
+            Err(error) => {
+                if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                    return Err(error);
+                }
+                log::logger().flush();
+                eprintln!(
+                    "\n空格翻译 · 启动配置未就绪\n配置：{}\n错误：{error:#}",
+                    path.display()
+                );
+                if !recover_configuration(&path)? {
+                    return Ok(());
+                }
+            }
+        }
+    };
+
     let stop = Arc::new(desktop::Stop::new());
-    let mut session = Session::new(engine, path)?;
     app_log!(info, target: logging::MENU_EVENT, "翻译程序已启动");
     session.menu("")?;
 
@@ -67,6 +92,95 @@ pub(super) fn run(engine: Engine, path: PathBuf) -> Result<()> {
     }
     app_log!(info, "翻译程序已退出");
     result
+}
+
+fn recover_configuration(path: &Path) -> Result<bool> {
+    println!(
+        "e 编辑主配置    edit inputs 编辑回填规则    primary 选择主语言\nr 重新加载      ? 配置帮助                 q 退出"
+    );
+    let mut input = io::stdin().lock();
+    let mut line = String::new();
+    loop {
+        print!("配置 > ");
+        io::stdout().flush()?;
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(false);
+        }
+        let result = match parse(&mut line) {
+            Ok(Command::Reload) => return Ok(true),
+            Ok(Command::Quit) => return Ok(false),
+            Ok(Command::Edit(file)) => edit_config(path, file),
+            Ok(Command::Primary(None)) => {
+                print_languages();
+                Ok(())
+            }
+            Ok(Command::Primary(Some(lang))) => config::save_primary_language(path, lang)
+                .map(|()| println!("主语言已保存为{}。输入 r 重新加载。", language_label(lang))),
+            Ok(Command::Backfill(enabled)) => {
+                save_backfill(path, enabled).map(|()| print_backfill_saved(enabled))
+            }
+            Ok(Command::Help | Command::Blank) => {
+                println!(
+                    "在 [[providers]] 中填写 base_url、model 和 api_key，然后输入 r。\n\
+                     密钥只填原值；也可从 PowerShell 运行 key set <提供商名>。\n\
+                     primary 查看主语言，primary ko 保存为韩语。\n\
+                     backfill on 开启输入框自动识别，backfill off 关闭。输入 q 退出。"
+                );
+                Ok(())
+            }
+            Ok(_) => Err(anyhow::anyhow!("配置未就绪。请用 e、r、? 或 q。")),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+        }
+    }
+}
+
+fn save_backfill(path: &Path, enabled: bool) -> Result<()> {
+    desktop::save_input_auto_detect(&path.with_file_name("input_boxes.toml"), enabled)
+}
+
+fn backfill_hint(settings: &desktop::Settings) -> &'static str {
+    if settings.auto_detect() {
+        "自动回填  backfill off 关闭识别"
+    } else if settings.allowed_app_count() == 0 {
+        "仅复制译文  backfill on 开启识别"
+    } else {
+        "回填限授权应用  backfill on 开启"
+    }
+}
+
+fn print_backfill_saved(enabled: bool) {
+    println!(
+        "输入框自动识别已{}（已保存）。",
+        if enabled { "开启" } else { "关闭，显式白名单仍有效" }
+    );
+}
+
+fn edit_config(path: &Path, file: Edit) -> Result<()> {
+    let input_path;
+    let path = if matches!(file, Edit::Inputs) {
+        input_path = path.with_file_name("input_boxes.toml");
+        desktop::ensure_input_file(&input_path)?;
+        &input_path
+    } else {
+        path
+    };
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .spawn()
+        .context("无法打开记事本")?;
+    println!(
+        "保存文件后输入 {} 生效。",
+        if matches!(file, Edit::Inputs) {
+            "reload inputs（启动配置界面输入 r）"
+        } else {
+            "r"
+        }
+    );
+    Ok(())
 }
 
 fn desktop_settings(config: &Config) -> desktop::Settings {
@@ -117,7 +231,9 @@ enum Command {
     Help,
     Menu,
     Mode(u16),
+    Primary(Option<Lang>),
     Direction(bool),
+    Backfill(bool),
     Status,
     Settings,
     Edit(Edit),
@@ -140,7 +256,19 @@ enum Command {
 
 fn parse(line: &mut str) -> Result<Command> {
     line.make_ascii_lowercase();
-    let mut words = line.split_whitespace();
+    let normalized = if line.contains(|ch: char| matches!(ch, '０'..='９')) {
+        Cow::Owned(
+            line.chars()
+                .map(|ch| match ch {
+                    '０'..='９' => char::from(b'0' + (ch as u32 - '０' as u32) as u8),
+                    _ => ch,
+                })
+                .collect::<String>(),
+        )
+    } else {
+        Cow::Borrowed(&*line)
+    };
+    let mut words = normalized.split_whitespace();
     let (verb, arg) = (words.next().unwrap_or_default(), words.next());
     let mode = |value: &str| -> Result<Command> {
         Ok(Command::Mode(
@@ -154,12 +282,16 @@ fn parse(line: &mut str) -> Result<Command> {
     ensure!(words.next().is_none(), "参数太多。输入 help 查看命令格式。");
     Ok(match (verb, arg) {
         ("", None) => Command::Blank,
-        ("help" | "?", None) => Command::Help,
+        ("help" | "?" | "？", None) => Command::Help,
         ("m" | "menu" | "modes" | "mods" | "mode" | "mod", None) => Command::Menu,
         ("mode" | "mod", Some(number)) => mode(number)?,
+        ("primary", value) => Command::Primary(value.map(config::parse_primary_language).transpose()?),
         ("direction" | "dir", Some("on")) => Command::Direction(true),
         ("direction" | "dir", Some("off")) => Command::Direction(false),
         ("direction" | "dir", _) => bail!("用法：direction on 或 direction off。"),
+        ("backfill", Some("on")) => Command::Backfill(true),
+        ("backfill", Some("off")) => Command::Backfill(false),
+        ("backfill", _) => bail!("用法：backfill on 或 backfill off。"),
         ("s" | "status", None) => Command::Status,
         ("settings", None) => Command::Settings,
         ("e", None) | ("edit", None | Some("main")) => Command::Edit(Edit::Main),
@@ -206,20 +338,39 @@ fn parse(line: &mut str) -> Result<Command> {
     })
 }
 
+fn print_languages() {
+    println!("可选主语言（所有模式通用）");
+    let layout = Layout::current();
+    let width = config::PRIMARY_LANGUAGES
+        .iter()
+        .map(|&lang| layout.cells(language_label(lang)) + 7)
+        .max()
+        .unwrap_or(1);
+    for row in config::PRIMARY_LANGUAGES.chunks((layout.width / width).clamp(1, 5)) {
+        for &lang in row {
+            let label = language_label(lang);
+            let gap = width - layout.cells(label) - 3;
+            print!("{} {label}{:gap$}", prompt::language_code(lang), "");
+        }
+        println!();
+    }
+    println!("输入 primary ko 或 primary 韩语 切换并保存。");
+}
+
 fn write_modes(
     out: &mut String,
-    modes: &[(u16, String)],
+    modes: &[(u16, String, Lang)],
     current: u16,
     layout: Layout,
 ) -> std::fmt::Result {
     let digits = modes
         .iter()
-        .map(|(id, _)| id.ilog10() as usize + 1)
+        .map(|(id, ..)| id.ilog10() as usize + 1)
         .max()
         .unwrap_or(1);
     let widest = modes
         .iter()
-        .map(|(_, name)| layout.cells(name))
+        .map(|(_, name, _)| layout.cells(name))
         .max()
         .unwrap_or(0);
     let cell = digits + 4 + widest + 3;
@@ -228,7 +379,7 @@ fn write_modes(
     let rows = modes.len().div_ceil(columns);
     for row in 0..rows {
         for index in (row..modes.len()).step_by(rows) {
-            let (id, name) = &modes[index];
+            let (id, name, _) = &modes[index];
             let mark = if *id == current { '>' } else { ' ' };
             write!(out, "{mark} {id:>digits$}  {name}")?;
             if index + rows < modes.len() {
@@ -248,18 +399,20 @@ struct Session {
     diagnostics: Arc<diagnostics::Snapshot>,
     diagnostic_worker: diagnostics::Worker,
     mode: Arc<AtomicU16>,
-    modes: Vec<(u16, String)>,
+    modes: Vec<(u16, String, Lang)>,
+    primary: Lang,
     direction_detection: bool,
     hotkey: Arc<RwLock<desktop::Settings>>,
     pending: Option<Delete>,
     frame: Option<Frame>,
 }
 
-fn available_modes(config: &Config) -> Vec<(u16, String)> {
+fn available_modes(config: &Config) -> Vec<(u16, String, Lang)> {
+    let primary = config.primary_language;
     config
         .modes
         .iter()
-        .map(|mode| (mode.id, mode.name.replace(char::is_control, " ")))
+        .map(|mode| (mode.id, crate::mode_label(mode, primary), mode.partner(primary)))
         .collect()
 }
 
@@ -273,6 +426,7 @@ impl Session {
             path,
             mode: Arc::new(AtomicU16::new(current.mode)),
             modes: available_modes(current),
+            primary: current.primary_language,
             direction_detection: current.direction_detection,
             hotkey: Arc::new(RwLock::new(settings)),
             diagnostics: engine.diagnostic_snapshot(),
@@ -285,18 +439,19 @@ impl Session {
 
     fn menu(&mut self, notice: &str) -> Result<()> {
         let current = self.mode.load(Ordering::Acquire);
-        let name = self.mode_name(current)?;
+        let (name, partner) = self.menu_mode(current)?;
+        let primary = language_label(self.primary);
+        let partner = language_label(partner);
         let layout = Layout::current();
         let settings = self.hotkey.read().unwrap().clone();
         let mut out = String::with_capacity(768);
         writeln!(out, "空格翻译    当前模式：{current}  {name}{notice}")?;
-        let (available, missing) = self.diagnostics.model_counts();
-        if missing > 0 {
-            writeln!(
-                out,
-                "模型：{available} 个可用，{missing} 个未启用   s 查看详情"
-            )?;
-        }
+        writeln!(out, "主语言：{primary} → {partner}    primary 切换主语言")?;
+        let (configured, missing) = self.diagnostics.model_counts();
+        writeln!(
+            out,
+            "模型：{configured} 个已配置，{missing} 个缺少密钥   s 查看验证状态"
+        )?;
         writeln!(
             out,
             "复制原文 → 点击输入框 → 连按 {} 次空格",
@@ -311,17 +466,8 @@ impl Session {
                 "关闭"
             }
         )?;
-        if settings.auto_detect() {
-            writeln!(out, "自动回填，位置不确定时只复制译文。")?;
-        } else if settings.allowed_app_count() == 0 {
-            writeln!(out, "仅复制译文。输入 edit inputs 设置回填。")?;
-        } else {
-            writeln!(
-                out,
-                "仅在已授权的 {} 个应用中尝试回填，其他应用只复制。",
-                settings.allowed_app_count()
-            )?;
-        }
+        let delivery = backfill_hint(&settings);
+        writeln!(out, "{delivery}")?;
         writeln!(
             out,
             "\n翻译模式（{}）  输入编号，按回车切换",
@@ -337,21 +483,13 @@ impl Session {
         )?;
         if layout.needs_compact(&out) {
             let mut compact = format!("空格翻译  当前模式：{current}{notice}\n");
-            if missing > 0 {
-                writeln!(compact, "模型：{available} 可用，{missing} 未启用  s 详情")?;
-            }
-            let delivery = if settings.auto_detect() {
-                "自动回填"
-            } else if settings.allowed_app_count() == 0 {
-                "仅复制"
-            } else {
-                "限授权回填"
-            };
+            writeln!(compact, "主语言：{primary} → {partner}  primary")?;
             writeln!(
                 compact,
-                "编号回车切换  空格 × {}  {delivery}",
-                settings.hotkey.taps
+                "模型：{configured} 已配置，{missing} 未配密钥  s 详情"
             )?;
+            writeln!(compact, "编号回车切换  空格 × {}", settings.hotkey.taps)?;
+            writeln!(compact, "{delivery}")?;
             writeln!(
                 compact,
                 "方向判定开关：{}    direction on/off 切换",
@@ -387,7 +525,7 @@ impl Session {
                     prompt.push_str("确认 [y/N]> ");
                 } else if layout.width < 40 || layout.menu_rows < self.modes.len() {
                     write!(prompt, "[{mode}]")?;
-                    let name = self.mode_name(mode)?;
+                    let (name, _) = self.menu_mode(mode)?;
                     if prompt.len() + layout.cells(name) + 10 < layout.width {
                         write!(prompt, " {name}")?;
                     }
@@ -431,7 +569,11 @@ impl Session {
         if pending.is_none()
             && matches!(
                 command,
-                Command::Mode(_) | Command::Menu | Command::Blank | Command::Reload
+                Command::Mode(_)
+                    | Command::Primary(Some(_))
+                    | Command::Menu
+                    | Command::Blank
+                    | Command::Reload
             )
         {
             self.frame = frame;
@@ -471,17 +613,21 @@ impl Session {
             Command::Cancel => {}
             Command::Help => help(),
             Command::Mode(id) => self.select_mode(id)?,
+            Command::Primary(None) => {
+                println!("当前主语言：{}", language_label(self.primary));
+                print_languages();
+            }
+            Command::Primary(Some(lang)) => self.set_primary(lang)?,
             Command::Direction(enabled) => self.set_direction_detection(enabled)?,
             Command::Status => self.status()?,
             Command::Settings => self.settings(),
-            Command::Edit(file) => self.edit(file)?,
+            Command::Edit(file) => edit_config(&self.path, file)?,
             Command::Reload => self.reload()?,
-            Command::ReloadInputs => {
-                let settings = self.hotkey.read().unwrap().clone();
-                let next = settings.load_inputs(&self.path.with_file_name("input_boxes.toml"))?;
-                *self.hotkey.write().unwrap() = next;
-                app_log!(info, "输入框规则已重载，旧回填授权已撤销。");
-                self.input_status();
+            Command::ReloadInputs => self.reload_inputs()?,
+            Command::Backfill(enabled) => {
+                save_backfill(&self.path, enabled)?;
+                self.reload_inputs()?;
+                print_backfill_saved(enabled);
             }
             Command::Logs(lines) => show_logs(&self.log_path, lines)?,
             Command::Debug(level) => {
@@ -562,46 +708,66 @@ impl Session {
         idle_engine(&self.engine)
     }
 
-    fn mode_name(&self, id: u16) -> Result<&str> {
+    fn menu_mode(&self, id: u16) -> Result<(&str, Lang)> {
         self.modes
             .iter()
-            .find(|(number, _)| *number == id)
-            .map(|(_, name)| name.as_str())
+            .find(|(number, ..)| *number == id)
+            .map(|(_, name, partner)| (name.as_str(), *partner))
             .with_context(|| format!("没有模式 {id}。按回车查看可选编号。"))
     }
 
     fn status(&self) -> Result<()> {
         let id = self.mode.load(Ordering::Acquire);
-        println!("当前模式：{id} · {}", self.mode_name(id)?);
+        let (name, partner) = self.menu_mode(id)?;
+        println!("当前模式：{id} · {name}");
+        println!(
+            "主语言：{} → {}，其他语言或无法识别时译为主语言。输入 primary 切换。",
+            language_label(self.primary),
+            language_label(partner)
+        );
         println!(
             "日志：{}（debug on / debug trace / debug off）",
             log::max_level()
         );
         println!("配置：{}", self.path.display());
         self.input_status();
-        match self.engine.try_lock() {
-            Ok(engine) => engine.status(),
-            Err(TryLockError::WouldBlock) => println!("后台任务正在运行；新模式用于下一次翻译。"),
-            Err(TryLockError::Poisoned(_)) => bail!("翻译线程异常，请重启程序。"),
-        }
+        self.diagnostics.print_model_status();
+        Ok(())
+    }
+
+    fn reload_inputs(&self) -> Result<()> {
+        let settings = self.hotkey.read().unwrap().clone();
+        let next = settings.load_inputs(&self.path.with_file_name("input_boxes.toml"))?;
+        *self.hotkey.write().unwrap() = next;
+        app_log!(info, "输入框规则已重载，旧回填授权已撤销。");
+        self.input_status();
         Ok(())
     }
 
     fn input_status(&self) {
         let settings = self.hotkey.read().unwrap().clone();
-        let count = settings.allowed_app_count();
+        println!("{}", backfill_hint(&settings));
         if settings.auto_detect() {
-            println!("回填：自动识别聊天框、网页输入框和搜索框；无法确认时只复制。");
-        } else if count == 0 {
-            println!("回填：仅复制译文（未开启自动识别且白名单为空）。");
+            println!("无法确认输入框时只复制译文。");
         } else {
-            println!("回填：仅限 {count} 个已授权应用。");
+            let count = settings.allowed_app_count();
+            println!("自动识别已关闭，已授权 {count} 个应用回填。");
         }
         println!("{}", settings.undo_status());
         println!(
             "输入框规则：{}（edit inputs / reload inputs）",
             self.path.with_file_name("input_boxes.toml").display()
         );
+    }
+
+    fn set_primary(&mut self, primary: Lang) -> Result<()> {
+        let mut engine = idle_engine(&self.engine)?;
+        config::save_primary_language(&self.path, primary)?;
+        engine.set_primary_language(primary);
+        self.primary = primary;
+        self.modes = available_modes(&engine.config);
+        drop(engine);
+        self.menu("（已保存）")
     }
 
     fn set_direction_detection(&mut self, enabled: bool) -> Result<()> {
@@ -620,7 +786,7 @@ impl Session {
     }
 
     fn select_mode(&mut self, id: u16) -> Result<()> {
-        self.mode_name(id)?;
+        self.menu_mode(id)?;
         let current = self.mode.load(Ordering::Acquire);
         config::save_mode(&self.path, id)?;
         self.mode.store(id, Ordering::Release);
@@ -659,6 +825,7 @@ impl Session {
         *self.hotkey.write().unwrap() = settings;
         self.mode.store(next.config.mode, Ordering::Release);
         self.modes = available_modes(&next.config);
+        self.primary = next.config.primary_language;
         self.direction_detection = next.config.direction_detection;
         self.log_path = log_path;
         next.inherit_history(&mut engine);
@@ -673,30 +840,6 @@ impl Session {
         self.input_status();
         println!("edit / edit main / edit modes / edit models 均打开此 TOML 配置。");
         println!("保存文件后输入 reload 生效。");
-    }
-
-    fn edit(&self, file: Edit) -> Result<()> {
-        let path = match file {
-            Edit::Main | Edit::Modes | Edit::Models => self.path.clone(),
-            Edit::Inputs => {
-                let path = self.path.with_file_name("input_boxes.toml");
-                desktop::ensure_input_file(&path)?;
-                path
-            }
-        };
-        std::process::Command::new("notepad.exe")
-            .arg(path)
-            .spawn()
-            .context("无法打开记事本")?;
-        println!(
-            "保存文件后输入 {} 生效。",
-            if matches!(file, Edit::Inputs) {
-                "reload inputs"
-            } else {
-                "reload"
-            }
-        );
-        Ok(())
     }
 }
 
@@ -721,6 +864,9 @@ fn help() {
         "
 切换与查看
   编号 + 回车          切换并保存翻译模式
+  primary              查看当前主语言和可选语言
+  primary ko / primary 韩语    切换并保存所有模式的主语言
+                       主语言译为模式对应语言，其他或未知语言译为主语言
   direction on/off     开关并保存特殊语言对方向判定
   回车 / menu / modes  返回模式菜单
   s / status           查看当前模式、模型和回填规则
@@ -730,6 +876,8 @@ fn help() {
   e / edit / edit main          打开当前 config.toml
   edit modes / edit models     同样打开当前 config.toml
   edit inputs / reload inputs  编辑 / 重载输入框规则
+  backfill on                  开启输入框自动识别，无法确认时只复制译文
+  backfill off                 关闭自动识别，仅在已授权应用中回填
   r / reload                   重载全部配置
   settings                     查看配置文件位置
   check / network              测试模型（可能计费）/ 诊断网络
@@ -754,6 +902,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chinese_input_method_help_and_numbers_work() -> Result<()> {
+        assert!(matches!(parse(&mut "？".to_owned())?, Command::Help));
+        for (input, expected) in [("９", 9), ("mode ９", 9), ("MODE ４2", 42)] {
+            assert!(matches!(parse(&mut input.to_owned())?, Command::Mode(id) if id == expected));
+        }
+        assert!(matches!(parse(&mut "logs １２".to_owned())?, Command::Logs(12)));
+        assert!(parse(&mut "０".to_owned()).is_err());
+        assert!(parse(&mut "６５５３６".to_owned()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn direction_command_parses_on_and_off() -> Result<()> {
         assert!(matches!(
             parse(&mut "direction on".to_owned())?,
@@ -770,11 +930,11 @@ mod tests {
     #[test]
     fn mode_grid_preserves_sparse_ids_and_names_when_columns_change() -> Result<()> {
         let modes = vec![
-            (1, "中英互译".into()),
-            (8, "中韩互译 · 非敬语".into()),
-            (9, "中韩互译 · 敬语".into()),
-            (40, "客户邮件".into()),
-            (120, "Custom".into()),
+            (1, "中英互译".into(), Lang::Eng),
+            (8, "中韩互译 · 非敬语".into(), Lang::Kor),
+            (9, "中韩互译 · 敬语".into(), Lang::Kor),
+            (40, "客户邮件".into(), Lang::Eng),
+            (120, "Custom".into(), Lang::Eng),
         ];
         for width in [32, 60, 100] {
             let mut text = String::new();
@@ -786,7 +946,7 @@ mod tests {
             write_modes(&mut text, &modes, 9, layout)?;
             assert_eq!(text.matches('>').count(), 1);
             assert!(text.contains(">   9  中韩互译 · 敬语"));
-            for (id, name) in &modes {
+            for (id, name, _) in &modes {
                 assert_eq!(text.matches(&format!("{id}  {name}")).count(), 1);
             }
             assert!(text.lines().all(|line| layout.cells(line) <= width));
@@ -802,8 +962,8 @@ mod tests {
     #[test]
     fn long_custom_names_do_not_hide_or_merge_adjacent_options() -> Result<()> {
         let modes = vec![
-            (42, "日本語と한국어のカスタム翻訳".into()),
-            (65535, "译文".into()),
+            (42, "日本語と한국어のカスタム翻訳".into(), Lang::Jpn),
+            (65535, "译文".into(), Lang::Eng),
         ];
         let mut text = String::new();
         write_modes(
@@ -825,12 +985,12 @@ mod tests {
     #[test]
     fn multilingual_names_keep_columns_aligned_without_losing_combining_marks() -> Result<()> {
         let modes = vec![
-            (1, "カタカナ · 한국".into()),
-            (2, "Cafe\u{301}".into()),
-            (3, "全角ＡＢ".into()),
-            (4, "カタカナ".into()),
-            (5, "한국어".into()),
-            (6, "Español".into()),
+            (1, "カタカナ · 한국".into(), Lang::Jpn),
+            (2, "Cafe\u{301}".into(), Lang::Fra),
+            (3, "全角ＡＢ".into(), Lang::Eng),
+            (4, "カタカナ".into(), Lang::Jpn),
+            (5, "한국어".into(), Lang::Kor),
+            (6, "Español".into(), Lang::Spa),
         ];
         for cjk in [false, true] {
             let mut text = String::new();
@@ -850,6 +1010,42 @@ mod tests {
             assert!(first.contains("> 5  한국어"));
             assert!(rows.next().is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_commands_persist_without_overwriting_app_rules_or_invalid_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rules = dir.path().join("input_boxes.toml");
+        let start = || {
+            Session::new(
+                Engine::new(Config::default(), dir.path())?,
+                dir.path().join("config.toml"),
+            )
+        };
+        std::fs::write(
+            &rules,
+            "auto_detect=true\n[[app]]\npath='C:/Apps/chat.exe'\ncontrols=['edit']",
+        )?;
+        let mut session = start()?;
+        session.execute(&mut "backfill off".to_owned())?;
+        assert!(!session.hotkey.read().unwrap().auto_detect());
+        drop(session);
+
+        let mut session = start()?;
+        assert!(!session.hotkey.read().unwrap().auto_detect());
+        assert_eq!(session.hotkey.read().unwrap().allowed_app_count(), 1);
+        session.execute(&mut "backfill on".to_owned())?;
+        assert!(session.hotkey.read().unwrap().auto_detect());
+        drop(session);
+
+        let mut session = start()?;
+        assert!(session.hotkey.read().unwrap().auto_detect());
+        let invalid = "auto_detect = [";
+        std::fs::write(&rules, invalid)?;
+        assert!(session.execute(&mut "backfill off".to_owned()).is_err());
+        assert!(session.hotkey.read().unwrap().auto_detect());
+        assert_eq!(std::fs::read_to_string(rules)?, invalid);
         Ok(())
     }
 
@@ -933,6 +1129,9 @@ mod tests {
             let _ = done.recv_timeout(std::time::Duration::from_secs(5));
         });
         ready.recv()?;
+        session.execute(&mut "primary".to_owned())?;
+        assert!(session.execute(&mut "primary ko".to_owned()).is_err());
+        assert_eq!(Config::load(&path)?.primary_language, Lang::Cmn);
         for (input, next) in [("8", 8), ("MOD 9", 9), ("mod2", 2)] {
             assert!(!session.execute(&mut input.to_owned())?);
             assert_eq!(session.mode.load(Ordering::Acquire), next);
@@ -952,6 +1151,29 @@ mod tests {
     }
 
     #[test]
+    fn primary_switch_updates_partners_and_preserves_custom_names() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        config::init(&path)?;
+        let mut config = Config::default();
+        config.modes[0].name = "客户邮件".into();
+        let mut session = Session::new(Engine::new(config, dir.path())?, path.clone())?;
+        session.execute(&mut "9".to_owned())?;
+        session.execute(&mut "primary 韩语".to_owned())?;
+        assert_eq!(session.menu_mode(1)?, ("客户邮件", Lang::Eng));
+        let (name, partner) = session.menu_mode(9)?;
+        assert_eq!(partner, Lang::Cmn);
+        assert!(name.contains("敬语") && !name.contains("非敬语"));
+        assert!(session.execute(&mut "primary invalid".to_owned()).is_err());
+        assert_eq!(session.primary, Lang::Kor);
+        assert_eq!(Config::load(&path)?.primary_language, Lang::Kor);
+        assert_eq!(session.engine.lock().unwrap().config.primary_language, Lang::Kor);
+        session.execute(&mut "primary zh".to_owned())?;
+        assert_eq!(session.menu_mode(9)?, ("中韩互译 · 敬语", Lang::Kor));
+        Ok(())
+    }
+
+    #[test]
     fn mode_and_direction_changes_preserve_runtime_state_when_saving_fails() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
@@ -967,6 +1189,9 @@ mod tests {
         std::fs::write(&path, invalid)?;
         assert!(session.execute(&mut "9".to_owned()).is_err());
         assert!(session.execute(&mut "direction off".to_owned()).is_err());
+        assert!(session.execute(&mut "primary ko".to_owned()).is_err());
+        assert_eq!(session.primary, Lang::Cmn);
+        assert_eq!(session.engine.lock().unwrap().config.primary_language, Lang::Cmn);
         assert_eq!(session.mode.load(Ordering::Acquire), 8);
         assert!(session.direction_detection);
         assert!(session.engine.lock().unwrap().config.direction_detection);
@@ -1009,13 +1234,15 @@ base_url = "http://127.0.0.1:1"
         assert!(session.engine.lock().unwrap().config.direction_detection);
 
         let edited = initial
-            .replace("mode = 1", "mode = 9")
+            .replace("mode = 1", "mode = 9\nprimary_language = \"ko\"")
             .replace("taps = 3", "taps = 4");
         std::fs::write(&path, &edited)?;
         session.reload()?;
         assert_eq!(session.mode.load(Ordering::Acquire), 9);
         assert!(!session.direction_detection);
         assert_eq!(session.hotkey.read().unwrap().hotkey.taps, 4);
+        assert_eq!(session.primary, Lang::Kor);
+        assert_eq!(session.menu_mode(9)?.1, Lang::Cmn);
 
         let diagnostics = session.diagnostics.clone();
         let replacement = initial
@@ -1035,6 +1262,8 @@ base_url = "http://127.0.0.1:1"
             assert!(session.reload().is_err());
             let engine = session.engine.lock().unwrap();
             assert_eq!(engine.config.mode, 9);
+            assert_eq!(session.primary, Lang::Kor);
+            assert_eq!(engine.config.primary_language, Lang::Kor);
             assert!(!engine.config.direction_detection);
             assert_eq!(session.mode.load(Ordering::Acquire), 9);
             assert!(!session.direction_detection);
