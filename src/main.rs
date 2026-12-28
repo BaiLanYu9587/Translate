@@ -9,6 +9,7 @@ mod credentials;
 mod desktop;
 mod diagnostics;
 mod engine;
+mod language;
 mod prompt;
 mod quality;
 mod store;
@@ -267,8 +268,8 @@ fn mode_label(mode: &config::Mode, primary: whatlang::Lang) -> String {
         let style = label.split_once('·').map_or("", |(_, style)| style.trim());
         let mut name = format!(
             "{}↔{}",
-            config::language_label(primary),
-            config::language_label(mode.partner(primary))
+            language::label(primary),
+            language::label(mode.partner(primary))
         );
         if !style.is_empty() {
             name.push_str(" · ");
@@ -281,7 +282,7 @@ fn mode_label(mode: &config::Mode, primary: whatlang::Lang) -> String {
 }
 
 fn print_modes(config: &Config) {
-    println!("主语言：{}", config::language_label(config.primary_language));
+    println!("主语言：{}", language::label(config.primary_language));
     for mode in &config.modes {
         println!(
             "{:>3} {}{}",

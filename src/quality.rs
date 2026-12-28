@@ -1,3 +1,4 @@
+use crate::language::{quality_code, quality_language};
 use anyhow::{Result, ensure};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -327,7 +328,7 @@ impl Settings {
                         }
                     }
                 }
-                if let Some(lang) = language(code) {
+                if let Some(lang) = quality_language(code) {
                     policy.features.retain(|f| f.lang != lang);
                     if let Some(main) = main_pattern {
                         policy.features.push(Feature {
@@ -597,9 +598,9 @@ impl Settings {
             "返回空文本或非法字符"
         );
         ensure!(
-            !output.trim_end_matches('.').eq_ignore_ascii_case(
-                "Language detection error, please specify input language explicitly"
-            ),
+            !output
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(crate::prompt::LANGUAGE_ERROR.trim_end_matches('.')),
             "翻译服务无法识别原文语言"
         );
         let invariant = source == output && invariant_identifier(source);
@@ -998,7 +999,7 @@ impl Policy {
                 group
                     .languages
                     .iter()
-                    .any(|code| language(code) == Some(lang))
+                    .any(|code| quality_language(code) == Some(lang))
             })
             .map(|(name, _)| name.as_str())
     }
@@ -1007,8 +1008,8 @@ impl Policy {
         let Some(source) = source else {
             return rule;
         };
-        let s = code(source);
-        let t = code(target);
+        let s = quality_code(source);
+        let t = quality_code(target);
         let sg = self.group(source);
         let tg = self.group(target);
         let candidates = [
@@ -1154,7 +1155,7 @@ impl Policy {
         let char_tokens = self
             .groups
             .iter()
-            .find(|(_, g)| g.languages.iter().any(|c| language(c) == Some(lang)))
+            .find(|(_, g)| g.languages.iter().any(|c| quality_language(c) == Some(lang)))
             .is_some_and(|(_, g)| g.tokenization_strategy == "char");
         let tokens: Vec<&str> = if char_tokens {
             normalized
@@ -1298,95 +1299,6 @@ fn short_language(text: &str) -> Option<Lang> {
         }
         _ => None,
     }
-}
-const LANG_CODES: &[(&str, Lang)] = &[
-    ("eo", Lang::Epo),
-    ("en", Lang::Eng),
-    ("ru", Lang::Rus),
-    ("zh", Lang::Cmn),
-    ("es", Lang::Spa),
-    ("pt", Lang::Por),
-    ("it", Lang::Ita),
-    ("bn", Lang::Ben),
-    ("fr", Lang::Fra),
-    ("de", Lang::Deu),
-    ("uk", Lang::Ukr),
-    ("ka", Lang::Kat),
-    ("ar", Lang::Ara),
-    ("hi", Lang::Hin),
-    ("ja", Lang::Jpn),
-    ("he", Lang::Heb),
-    ("yi", Lang::Yid),
-    ("pl", Lang::Pol),
-    ("am", Lang::Amh),
-    ("jv", Lang::Jav),
-    ("ko", Lang::Kor),
-    ("no", Lang::Nob),
-    ("da", Lang::Dan),
-    ("sv", Lang::Swe),
-    ("fi", Lang::Fin),
-    ("tr", Lang::Tur),
-    ("nl", Lang::Nld),
-    ("hu", Lang::Hun),
-    ("cs", Lang::Ces),
-    ("el", Lang::Ell),
-    ("bg", Lang::Bul),
-    ("be", Lang::Bel),
-    ("mr", Lang::Mar),
-    ("kn", Lang::Kan),
-    ("ro", Lang::Ron),
-    ("sl", Lang::Slv),
-    ("hr", Lang::Hrv),
-    ("sr", Lang::Srp),
-    ("mk", Lang::Mkd),
-    ("lt", Lang::Lit),
-    ("lv", Lang::Lav),
-    ("et", Lang::Est),
-    ("ta", Lang::Tam),
-    ("vi", Lang::Vie),
-    ("ur", Lang::Urd),
-    ("th", Lang::Tha),
-    ("gu", Lang::Guj),
-    ("uz", Lang::Uzb),
-    ("pa", Lang::Pan),
-    ("az", Lang::Aze),
-    ("id", Lang::Ind),
-    ("te", Lang::Tel),
-    ("fa", Lang::Pes),
-    ("ml", Lang::Mal),
-    ("or", Lang::Ori),
-    ("my", Lang::Mya),
-    ("ne", Lang::Nep),
-    ("si", Lang::Sin),
-    ("km", Lang::Khm),
-    ("tk", Lang::Tuk),
-    ("ak", Lang::Aka),
-    ("zu", Lang::Zul),
-    ("sn", Lang::Sna),
-    ("af", Lang::Afr),
-    ("la", Lang::Lat),
-    ("sk", Lang::Slk),
-    ("ca", Lang::Cat),
-    ("tl", Lang::Tgl),
-    ("hy", Lang::Hye),
-    ("cy", Lang::Cym),
-];
-fn language(code: &str) -> Option<Lang> {
-    match code {
-        "zh-CN" | "zh-TW" => Some(Lang::Cmn),
-        "nb" => Some(Lang::Nob),
-        _ => LANG_CODES
-            .iter()
-            .find(|(key, _)| *key == code)
-            .map(|(_, lang)| *lang)
-            .or_else(|| Lang::from_code(code)),
-    }
-}
-fn code(lang: Lang) -> &'static str {
-    LANG_CODES
-        .iter()
-        .find(|(_, value)| *value == lang)
-        .map_or_else(|| lang.code(), |(code, _)| *code)
 }
 
 #[cfg(test)]

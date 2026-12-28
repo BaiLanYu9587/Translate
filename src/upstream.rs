@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(test)]
 use whatlang::Lang;
 
 #[derive(Deserialize)]
@@ -30,6 +31,9 @@ struct Defaults {
 static DEFAULTS: std::sync::LazyLock<Defaults> = std::sync::LazyLock::new(|| {
     let mut defaults: Defaults = toml::from_str(include_str!("upstream_defaults.toml"))
         .expect("内置默认配置必须是有效的 TOML");
+    // TOML multiline strings use LF even in a CRLF checkout. Keep generated prompts stable.
+    defaults.modes["prompt_template"] =
+        Value::String(crate::prompt::DEFAULT_TEMPLATE.replace("\r\n", "\n"));
     let modes = defaults.modes["translation_modes"]
         .as_mapping_mut()
         .expect("内置翻译模式必须是映射");
@@ -476,6 +480,10 @@ fn color(value: &Value, key: &str) -> Result<u32> {
         .with_context(|| format!("GUI 颜色 {key} 须为 #RRGGBB"))
 }
 
+pub(crate) fn default_particles() -> Result<HashMap<String, Vec<String>>> {
+    parse_particles(&DEFAULTS.modes)
+}
+
 fn parse_particles(modes: &Value) -> Result<HashMap<String, Vec<String>>> {
     let mapping = modes["tone_particles"]
         .as_mapping()
@@ -515,12 +523,12 @@ fn parse_modes(modes: &Value, defaults: &[Mode]) -> Result<Vec<Mode>> {
         let target: String = field(mode, "target_lang")?;
         let fallback: String = field(mode, "default_lang")?;
         let style: String = field(mode, "style")?;
-        let from = language(
+        let from = crate::language::parse(
             optional_string(mode, "source_code")?
                 .as_deref()
                 .unwrap_or(&source),
         )?;
-        let to = language(
+        let to = crate::language::parse(
             optional_string(mode, "target_code")?
                 .as_deref()
                 .unwrap_or(&target),
@@ -544,7 +552,7 @@ fn parse_modes(modes: &Value, defaults: &[Mode]) -> Result<Vec<Mode>> {
             name,
             source: from,
             target: to,
-            fallback: language(
+            fallback: crate::language::parse(
                 optional_string(mode, "default_code")?
                     .as_deref()
                     .unwrap_or(&fallback),
@@ -556,28 +564,6 @@ fn parse_modes(modes: &Value, defaults: &[Mode]) -> Result<Vec<Mode>> {
         });
     }
     Ok(result)
-}
-
-pub(crate) fn language(name: &str) -> Result<Lang> {
-    use Lang::*;
-    let language = match name.to_ascii_lowercase().as_str() {
-        "zh" | "zh-cn" | "zh-tw" | "中文" | "汉语" | "chinese" => Cmn,
-        "en" | "英文" | "英语" | "english" => Eng,
-        "ja" | "日文" | "日语" | "japanese" => Jpn,
-        "ko" | "韩文" | "韩语" | "korean" => Kor,
-        "de" | "德文" | "德语" | "german" => Deu,
-        "fr" | "法文" | "法语" | "french" => Fra,
-        "it" | "意大利文" | "意大利语" | "italian" => Ita,
-        "es" | "西班牙文" | "西班牙语" | "spanish" => Spa,
-        "ru" | "俄文" | "俄语" | "russian" => Rus,
-        "pt" | "葡萄牙文" | "葡萄牙语" | "portuguese" => Por,
-        "ar" | "阿拉伯文" | "阿拉伯语" | "arabic" => Ara,
-        "vi" | "越南文" | "越南语" | "vietnamese" => Vie,
-        "th" | "泰文" | "泰语" | "thai" => Tha,
-        "km" | "高棉文" | "高棉语" | "柬埔寨语" | "cambodian" | "khmer" => Khm,
-        code => Lang::from_code(code).ok_or_else(|| anyhow!("翻译模式语言不受支持"))?,
-    };
-    Ok(language)
 }
 
 fn parse_models(models: &Value) -> Result<Vec<ProviderConfig>> {

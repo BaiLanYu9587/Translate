@@ -2,11 +2,12 @@ mod screen;
 
 use crate::{
     ClearTarget, clear,
-    config::{self, Config, language_label},
+    config::{self, Config},
     desktop,
     diagnostics::{self, Kind},
     engine::Engine,
-    logging, prompt, show_logs,
+    language::{self, label as language_label},
+    logging, show_logs,
 };
 use anyhow::{Context, Result, bail, ensure};
 use screen::{Frame, Layout};
@@ -285,7 +286,7 @@ fn parse(line: &mut str) -> Result<Command> {
         ("help" | "?" | "？", None) => Command::Help,
         ("m" | "menu" | "modes" | "mods" | "mode" | "mod", None) => Command::Menu,
         ("mode" | "mod", Some(number)) => mode(number)?,
-        ("primary", value) => Command::Primary(value.map(config::parse_primary_language).transpose()?),
+        ("primary", value) => Command::Primary(value.map(language::primary).transpose()?),
         ("direction" | "dir", Some("on")) => Command::Direction(true),
         ("direction" | "dir", Some("off")) => Command::Direction(false),
         ("direction" | "dir", _) => bail!("用法：direction on 或 direction off。"),
@@ -341,16 +342,16 @@ fn parse(line: &mut str) -> Result<Command> {
 fn print_languages() {
     println!("可选主语言（所有模式通用）");
     let layout = Layout::current();
-    let width = config::PRIMARY_LANGUAGES
+    let width = language::PRIMARY_LANGUAGES
         .iter()
         .map(|&lang| layout.cells(language_label(lang)) + 7)
         .max()
         .unwrap_or(1);
-    for row in config::PRIMARY_LANGUAGES.chunks((layout.width / width).clamp(1, 5)) {
+    for row in language::PRIMARY_LANGUAGES.chunks((layout.width / width).clamp(1, 5)) {
         for &lang in row {
             let label = language_label(lang);
             let gap = width - layout.cells(label) - 3;
-            print!("{} {label}{:gap$}", prompt::language_code(lang), "");
+            print!("{} {label}{:gap$}", language::code(lang), "");
         }
         println!();
     }

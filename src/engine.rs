@@ -439,8 +439,8 @@ impl Engine {
             .rposition(|turn| {
                 turn.original != source
                     || turn.direction != direction.role
-                    || turn.source_lang != direction.source.map_or("unknown", prompt::language_code)
-                    || turn.target_lang != prompt::language_code(direction.target)
+                    || turn.source_lang != direction.source.map_or("unknown", crate::language::code)
+                    || turn.target_lang != crate::language::code(direction.target)
             })
             .map_or(0, |index| index + 1);
         let eligible = &previous[..retry_start];
@@ -518,15 +518,9 @@ impl Engine {
                     app_log!(debug, "缓存拒绝：类别=清洗规则要求修改输出");
                 }
                 let valid = unchanged
-                    && assess(
-                        &self.config.quality,
-                        source,
-                        result,
-                        direction.source,
-                        direction.target,
-                        has_context,
-                    )
-                    .is_ok();
+                    && self.config.quality
+                        .assess(source, result, direction.source, direction.target, has_context)
+                        .is_ok();
                 if valid && let Some(memo) = &mut self.memo {
                     memo.verified.put(key, stamp);
                 }
@@ -689,8 +683,7 @@ impl Network {
             let result = response.and_then(|result| {
                 let cleaned = self.quality.clean_output(result.trim());
                 let trimmed = cleaned.trim();
-                assess(
-                    &self.quality,
+                self.quality.assess(
                     source,
                     trimmed,
                     plan.direction.source,
@@ -796,21 +789,6 @@ impl Network {
         }
         bail!("重试次数配置无效")
     }
-}
-
-fn assess(
-    settings: &crate::quality::Settings,
-    source: &str,
-    result: &str,
-    from: Option<Lang>,
-    target: Lang,
-    history: bool,
-) -> Result<()> {
-    if result == prompt::LANGUAGE_ERROR {
-        app_log!(debug, "译文拒绝：类别=服务语言检测失败");
-        bail!("翻译服务无法识别原文语言");
-    }
-    settings.assess(source, result, from, target, history)
 }
 
 fn mode_scope(mode: &Mode, primary: Lang) -> Digest {
@@ -1829,8 +1807,7 @@ mod tests {
             Lang::Jpn
         );
         assert!(
-            assess(
-                settings,
+            settings.assess(
                 "您好",
                 "Hello!",
                 Some(Lang::Cmn),
@@ -1839,10 +1816,9 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(assess(settings, "您好", "您好", Some(Lang::Cmn), Lang::Eng, false).is_err());
+        assert!(settings.assess("您好", "您好", Some(Lang::Cmn), Lang::Eng, false).is_err());
         assert!(
-            assess(
-                settings,
+            settings.assess(
                 "Hello",
                 "你好！",
                 Some(Lang::Eng),
@@ -1851,10 +1827,9 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(assess(settings, "Hello", "...", Some(Lang::Eng), Lang::Cmn, false).is_err());
+        assert!(settings.assess("Hello", "...", Some(Lang::Eng), Lang::Cmn, false).is_err());
         assert!(
-            assess(
-                settings,
+            settings.assess(
                 "你好",
                 prompt::LANGUAGE_ERROR,
                 Some(Lang::Cmn),

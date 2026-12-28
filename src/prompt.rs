@@ -100,73 +100,6 @@ fn language_name(lang: Lang) -> &'static str {
     }
 }
 
-pub(crate) fn language_code(lang: Lang) -> &'static str {
-    language_data(lang).0
-}
-
-// Upstream joins each language's tone categories in order and escapes punctuation as regex literals.
-fn language_data(lang: Lang) -> (&'static str, &'static str) {
-    match lang {
-        Lang::Cmn => (
-            "zh",
-            r"哈|哈哈|嘻嘻|嘿嘿|好耶|太棒了|开心|真好|绝了|芜湖|起飞|哼|切|怒|可恶|气死我了|草|我靠|妈的|滚|呜|呜呜呜|泪目|难过|伤心|唉|嗐|麻了|哇|呀|哟|哇塞|咦|欸|哎呀|哎哟|我趣|嗯|哦|嘛|吧|呢|啦|呵|呸|哎|啧|啧啧|呃|额|啊对对对",
-        ),
-        Lang::Eng => (
-            "en",
-            r"lol|lmao|rofl|haha|hehe|yay|awesome|cool|great|lit|dope|sick|grr|ugh|furious|annoyed|damn|hell|pissed|screw\ you|sigh|sad|crying|alas|bummer|omg|wow|oops|gee|holy\ cow|no\ way|yeah|duh|meh|smh|tsk|ew|nah|whatever|bruh|welp",
-        ),
-        Lang::Jpn => (
-            "ja",
-            r"w|ww|www|笑|草|（笑）|やったー|最高|うれしい|神|マジ卍|ちっ|むかつく|うざい|おこ|キレそう|くそ|ふざけんな|はぁ|ふぅ|悲しい|泣ける|ぴえん|えっ|あっ|まじ|えー|は\?|嘘|乙|うぽつ|うーん|ふーん|まあ|なるほど",
-        ),
-        Lang::Kor => (
-            "ko",
-            r"ㅋ|ㅋㅋ|ㅎ|ㅎㅎ|헤|아싸|대박|짱|오예|개꿀|ㅡㅡ|화나|빡쳐|짜증나|미쳤어|아오|씨발|개빡치네|ㅜ|ㅠㅠ|슬퍼|슬프다|아쉽다|헐|헉|대박|진짜\?|아|네|음|글쎄|흠|에휴|으|쯧|쯧쯧|하|허",
-        ),
-        Lang::Deu => (
-            "de",
-            r"haha|hehe|toll|super|geil|spitze|grr|wütend|sauer|genervt|verdammt|scheiße|seufz|traurig|schnief|ach\ je|oha|ach|wow|echt\?|krass|ne|ja|doch|mal|naja|schon|halt|tja|pff|hm|achso",
-        ),
-        Lang::Fra => (
-            "fr",
-            r"lol|mdr|ptdr|haha|génial|super|cool|nickel|pff|fâché|énervé|merde|putain|ça\ suffit|soupir|triste|mince|zut|oh|ah|ouah|la\ vache|c'est\ pas\ vrai|hein|quoi|eh\ bien|ben|ouais|bah|bof|tss|oups",
-        ),
-        Lang::Spa => (
-            "es",
-            r"jaja|jeje|genial|guay|chévere|qué\ bueno|grr|enfadado|enojado|molesto|joder|mierda|coño|suspiro|triste|qué\ pena|dios|guau|ay|ostia|no\ me\ digas|eh|pues|vale|no|bueno|venga|uff|pff|bah|ajá|oye|hmm",
-        ),
-        Lang::Ita => (
-            "it",
-            r"haha|hehe|grande|figo|bello|che\ figata|grr|arrabbiato|infastidito|cazzo|merda|sospiro|triste|peccato|uffa|oddio|wow|ops|caspita|davvero\?|eh|beh|dai|cioè|uff|mah|bah|tsk|eh\ già|boh|vabbè",
-        ),
-        Lang::Por => (
-            "pt",
-            r"haha|hehe|rsrs|kkk|legal|massa|daora|show|grr|bravo|irritado|nervoso|porra|merda|caralho|suspiro|triste|que\ pena|mds|nossa|opa|eita|caraca|né|pois|então|ué|aff|pff|tsc|bah",
-        ),
-        Lang::Rus => (
-            "ru",
-            r"хаха|хехе|круто|супер|класс|отлично|злой|бесит|раздражает|блин|черт|сука|эх|эхх|грустно|жаль|ого|ой|ай|ничего\ себе|ну|да|же|ага|угу|фу|хм|тьфу",
-        ),
-        Lang::Vie => (
-            "vi",
-            r"hihi|hehe|tuyệt|sướng|vui|đã|hừ|tức|giận|điên|chết\ tiệt|đm|huhu|hic|buồn|khóc|chán|á|chời|trời|ôi|ặc|thật\ á\?|ạ|nhé|nha|ấy|ơi|haiz|haizz|ờ|ớ",
-        ),
-        Lang::Tha => (
-            "th",
-            r"ฮ่าฮ่า|ฮิฮิ|555|สุดยอด|เจ๋ง|ดีใจ|เริ่ด|โกรธ|โมโห|หงุดหงิด|ชิ|แม่ง|ให้ตายสิ|เศร้า|ร้องไห้|เฮ้อ|เสียใจ|โห|โอ้|เห้ย|จริงดิ|นะ|ค่ะ|ครับ|จ้า|ล่ะ|จ้ะ|จ๊ะ|เหอะ|เซ็ง",
-        ),
-        Lang::Ara => (
-            "ar",
-            r"هههه|رائع|حلو|جميل|عظيم|غاضب|منزعج|تبا|اللعنة|آه|حزين|يا\ للحسرة|أوه|يا\ إلهي|يا\ ساتر|عجبا|والله|يعني|طيب|حسناً|تمام|أف|هه|بس|عادي",
-        ),
-        Lang::Khm => (
-            "km",
-            r"ហាហា|ហិហិ|ល្អណាស់|សប្បាយ|สุดยอด|ខឹង|โมโห|តូចចិត្ត|เสียใจ|អូ|អ្ហា៎|ពិតមែនឬ\?|ណា|ទេ|ហើយ|ចា៎|បាទ|ហ្នឹងហើយ",
-        ),
-        other => (other.code(), ""),
-    }
-}
-
 const FIELDS: &[&str] = &[
     "input_lang",
     "output_lang",
@@ -273,8 +206,19 @@ impl Compiled {
             parts.iter().any(|part| matches!(part, Part::Original)),
             "提示词必须包含 {{original_text}}，否则模型收不到原文"
         );
-        let tones: std::collections::HashMap<String, String> = config
-            .tone_particles
+        // A nonempty custom map replaces all defaults, even for omitted languages.
+        let defaults;
+        let particles = if config.tone_particles.is_empty()
+            && parts
+                .iter()
+                .any(|part| matches!(part, Part::SourceTone | Part::TargetTone))
+        {
+            defaults = crate::upstream::default_particles()?;
+            &defaults
+        } else {
+            &config.tone_particles
+        };
+        let tones = particles
             .iter()
             .map(|(code, tones)| {
                 let mut rendered = String::new();
@@ -302,7 +246,7 @@ impl Compiled {
             "提示词编译完成：模板 {} 字节，片段 {}，自定义语气语言 {}",
             config.template.len(),
             parts.len(),
-            tones.len()
+            config.tone_particles.len()
         );
         let history_slots = parts
             .iter()
@@ -359,12 +303,10 @@ impl Compiled {
     }
 
     fn tone(&self, lang: Lang) -> &str {
-        let (code, default) = language_data(lang);
         self.tones
-            .get(code)
+            .get(crate::language::code(lang))
             .or_else(|| self.tones.get(lang.code()))
-            .map(String::as_str)
-            .unwrap_or(if self.tones.is_empty() { default } else { "" })
+            .map_or("", String::as_str)
     }
 
     pub(crate) fn render(
@@ -687,7 +629,12 @@ mod tests {
             );
         }
         let default = Compiled::new(&PromptConfig::default()).unwrap();
-        assert_eq!(default.tone(Lang::Eng), language_data(Lang::Eng).1);
+        assert_eq!(
+            default.tone(Lang::Eng),
+            r"lol|lmao|rofl|haha|hehe|yay|awesome|cool|great|lit|dope|sick|grr|ugh|furious|annoyed|damn|hell|pissed|screw\ you|sigh|sad|crying|alas|bummer|omg|wow|oops|gee|holy\ cow|no\ way|yeah|duh|meh|smh|tsk|ew|nah|whatever|bruh|welp"
+        );
+        let migrated = crate::upstream::current_defaults().unwrap();
+        assert_eq!(default.tones, Compiled::new(&migrated.prompt).unwrap().tones);
         let mut config = config;
         config.tone_particles.clear();
         config

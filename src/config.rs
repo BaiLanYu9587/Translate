@@ -1,4 +1,4 @@
-use crate::{api::ProviderConfig, logging, prompt, quality, upstream};
+use crate::{api::ProviderConfig, language, logging, prompt, quality, upstream};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -180,42 +180,12 @@ impl Mode {
     }
 }
 
-#[cfg(any(windows, test))]
-pub(crate) const PRIMARY_LANGUAGES: &[Lang] = &[
-    Lang::Cmn, Lang::Eng, Lang::Jpn, Lang::Kor, Lang::Deu, Lang::Fra, Lang::Ita, Lang::Spa,
-    Lang::Rus, Lang::Por, Lang::Ara, Lang::Vie, Lang::Tha, Lang::Khm,
-];
-
-pub(crate) fn language_label(lang: Lang) -> &'static str {
-    match lang {
-        Lang::Cmn => "中文",
-        Lang::Eng => "英语",
-        Lang::Jpn => "日语",
-        Lang::Kor => "韩语",
-        Lang::Deu => "德语",
-        Lang::Fra => "法语",
-        Lang::Ita => "意大利语",
-        Lang::Spa => "西班牙语",
-        Lang::Rus => "俄语",
-        Lang::Por => "葡萄牙语",
-        Lang::Ara => "阿拉伯语",
-        Lang::Vie => "越南语",
-        Lang::Tha => "泰语",
-        Lang::Khm => "高棉语",
-        _ => lang.eng_name(),
-    }
-}
-
-pub(crate) fn parse_primary_language(name: &str) -> Result<Lang> {
-    upstream::language(name.trim()).map_err(|_| anyhow::anyhow!("不支持的主语言"))
-}
-
 fn read_primary<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Lang, D::Error> {
-    parse_primary_language(&String::deserialize(de)?).map_err(serde::de::Error::custom)
+    language::primary(&String::deserialize(de)?).map_err(serde::de::Error::custom)
 }
 
 fn write_primary<S: serde::Serializer>(lang: &Lang, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(prompt::language_code(*lang))
+    serializer.serialize_str(language::code(*lang))
 }
 
 fn read_lang<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Lang, D::Error> {
@@ -540,7 +510,7 @@ pub(crate) fn save_primary_language(path: &Path, primary: Lang) -> Result<()> {
     save_value(
         path,
         "primary_language",
-        format_args!("\"{}\"", prompt::language_code(primary)),
+        format_args!("\"{}\"", language::code(primary)),
     )
 }
 
@@ -560,9 +530,9 @@ mod tests {
 
     #[test]
     fn primary_language_accepts_aliases_and_serializes_short_codes() -> Result<()> {
-        for &lang in PRIMARY_LANGUAGES {
-            assert_eq!(parse_primary_language(language_label(lang))?, lang);
-            assert_eq!(parse_primary_language(prompt::language_code(lang))?, lang);
+        for &lang in language::PRIMARY_LANGUAGES {
+            assert_eq!(language::primary(language::label(lang))?, lang);
+            assert_eq!(language::primary(language::code(lang))?, lang);
         }
         for alias in [" ko ", "KOR", "Korean", "韩语", "韩文"] {
             let config: Config = toml::from_str(&format!("primary_language = '{alias}'"))?;
@@ -571,7 +541,7 @@ mod tests {
             assert!(toml::to_string(&config)?.contains("primary_language = \"ko\""));
         }
         for invalid in ["", "zz", "unknown"] {
-            assert!(parse_primary_language(invalid).is_err());
+            assert!(language::primary(invalid).is_err());
             assert!(toml::from_str::<Config>(&format!("primary_language = '{invalid}'")).is_err());
         }
         Ok(())

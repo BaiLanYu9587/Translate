@@ -614,8 +614,8 @@ impl Store {
         let turns = &mut history.turns;
         let source_lang = direction
             .source
-            .map_or("unknown", crate::prompt::language_code);
-        let target_lang = crate::prompt::language_code(direction.target);
+            .map_or("unknown", crate::language::code);
+        let target_lang = crate::language::code(direction.target);
         if turns.last().is_some_and(|turn| {
             turn.original == original
                 && turn.translation == translation
