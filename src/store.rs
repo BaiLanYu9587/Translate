@@ -268,9 +268,12 @@ impl Store {
             for key in expired {
                 self.history.pop(&key);
             }
-            removed += self.clean_files(Some(Duration::from_secs(self.context_ttl)))?;
-            if let Some(db) = &self.db {
-                removed += db.execute("DELETE FROM contexts WHERE updated < ?1", [oldest])?;
+            if self.persist_context {
+                if self.context_dir.is_some() {
+                    removed += self.clean_files(Some(Duration::from_secs(self.context_ttl)))?;
+                } else if let Some(db) = &self.db {
+                    removed += db.execute("DELETE FROM contexts WHERE updated < ?1", [oldest])?;
+                }
             }
         }
         app_log!(debug, "内存对话过期清理完成：删除会话数={context_removed}");

@@ -552,6 +552,72 @@ fn sqlite_context_ttl_migrates_legacy_rows_and_expires_without_periodic_cleanup(
 }
 
 #[test]
+fn history_expiry_only_touches_the_enabled_backend_but_explicit_clear_reaches_both() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cfg = root.path().join("config.toml");
+    crate::config::init(&cfg)?;
+    let mut config = crate::config::Config::load(&cfg)?;
+    let direction = crate::prompt::direction("你好", config.mode(1)?, &config.quality);
+    let options = config.upstream.as_mut().unwrap();
+    options.cache_path = root.path().join("translations.sqlite3");
+    options.context_days = 1;
+    options.store_enabled = true;
+    let mut settings = Storage {
+        disk_entries: 10,
+        context_expire_days: 1,
+        persist_context: true,
+        context_pairs: 1,
+        ..Storage::default()
+    };
+    let key = [1; 32];
+    let mut sql = Store::new(root.path(), &settings, None)?;
+    sql.remember(key, true, "old", "translation", direction)?;
+    let db = sql.db.as_ref().unwrap();
+    db.execute("UPDATE contexts SET updated = 0", [])?;
+    let count = || {
+        db.query_row("SELECT COUNT(*) FROM contexts", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+
+    let mut files = Store::new(root.path(), &settings, Some(options))?;
+    files.remember(key, true, "old", "translation", direction)?;
+    let path = files.context_path(&key).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_modified(UNIX_EPOCH)?;
+    drop(files);
+    assert_eq!(count()?, 1);
+
+    for (persist, pairs) in [(false, 1), (true, 0)] {
+        settings.persist_context = persist;
+        settings.context_pairs = pairs;
+        Store::new(root.path(), &settings, None)?.cleanup()?;
+        Store::new(root.path(), &settings, Some(options))?.cleanup()?;
+        assert_eq!(count()?, 1);
+        assert!(path.is_file());
+    }
+
+    settings.persist_context = true;
+    settings.context_pairs = 1;
+    let mut files = Store::new(root.path(), &settings, Some(options))?;
+    assert!(!path.exists());
+    assert_eq!(count()?, 1);
+    Store::new(root.path(), &settings, None)?;
+    assert_eq!(count()?, 0);
+
+    files.remember(key, true, "new", "translation", direction)?;
+    drop(files);
+    Store::new(root.path(), &settings, None)?.remember(key, true, "new", "translation", direction)?;
+    settings.persist_context = false;
+    Store::new(root.path(), &settings, Some(options))?.clear(true)?;
+    assert!(!path.exists());
+    assert_eq!(count()?, 0);
+    Ok(())
+}
+
+#[test]
 fn file_history_expiry_is_lazy_and_does_not_discard_a_newer_memory_turn() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cfg = root.path().join("config.toml");

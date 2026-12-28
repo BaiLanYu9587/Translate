@@ -79,7 +79,7 @@ fn preview_copy(listener: Option<&clipboard::CopyListener>, jobs: &mpsc::Sender<
         } else {
             PreviewKind::Draft
         };
-        let probe = Probe::new(focus, apps, sequence, kind, state.thread);
+        let probe = Probe::new(focus, apps, sequence, kind);
         request = Some(Arc::downgrade(&probe));
         state.probe = Some(probe);
     });
@@ -124,8 +124,7 @@ fn preview_draft(jobs: &mpsc::Sender<Work>) -> Result<()> {
             return;
         }
         state.draft_retry = None;
-        let probe =
-            Probe::new(focus, apps, sequence, PreviewKind::Draft, state.thread);
+        let probe = Probe::new(focus, apps, sequence, PreviewKind::Draft);
         request = Some(Arc::downgrade(&probe));
         state.probe = Some(probe);
     });
@@ -136,16 +135,22 @@ fn preview_draft(jobs: &mpsc::Sender<Work>) -> Result<()> {
     Ok(())
 }
 
-fn trigger(
+pub(super) fn trigger(
     settings: &RwLock<Settings>,
     jobs: &mpsc::Sender<Work>,
     active: &mut Option<Active>,
+    ready: Option<std::sync::Weak<Probe>>,
 ) -> Result<()> {
     let mut pending = None;
     change_hook_state(|state| {
-        if state.pending.is_none()
-            && let Some(deferred) = state.deferred_trigger.take()
-        {
+        if let Some(id) = ready {
+            // A cancelled preview can finish during a subsequent gesture.
+            if !state.probe.as_ref().is_some_and(|p| id.as_ptr() == Arc::as_ptr(p)) {
+                return;
+            }
+            let Some(deferred) = state.deferred_trigger.take() else {
+                return;
+            };
             let focus = deferred.focus;
             let probe = state.probe.take();
             let edit = state.settings.try_read().ok().map_or(
@@ -280,7 +285,7 @@ pub(super) fn pump(
                         probe = state
                             .probe
                             .as_ref()
-                            .filter(|p| !p.copying() && !p.ready.load(Ordering::Acquire))
+                            .filter(|p| !p.copying() && !p.ready())
                             .map(Arc::downgrade);
                     });
                     if let Some(probe) = probe {
@@ -295,7 +300,7 @@ pub(super) fn pump(
                         state::report_blocked(reason);
                     }
                 }
-                events::TRIGGER if thread_message => trigger(settings, jobs, &mut active)?,
+                events::TRIGGER if thread_message => trigger(settings, jobs, &mut active, None)?,
                 events::INVALIDATED if thread_message => {
                     if let Some(job) = &active {
                         let mut reason = None;
@@ -320,6 +325,7 @@ pub(super) fn pump(
                 return Ok(());
             }
             match result_rx.try_recv() {
+                Ok(WorkerEvent::PreviewReady(id)) => trigger(settings, jobs, &mut active, Some(id))?,
                 Ok(WorkerEvent::Authorize(approve)) => {
                     let _task = active.as_ref().map(|job| job.pending.task.enter());
                     ring.hide();

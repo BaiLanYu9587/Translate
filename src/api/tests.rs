@@ -421,8 +421,41 @@ async fn interrupted_response_is_a_safe_service_error() {
         provider.status(),
         ProviderStatus::ServiceError(Some(RequestError::Read))
     );
+    assert!(!error.downcast_ref::<RequestError>().unwrap().retryable());
     assert!(!format!("{error:#}").contains("private-user-text"));
     server.join().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stalled_response_body_is_a_retryable_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut stream = request(&listener).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nprivate-body")
+            .unwrap();
+        // Keep the incomplete response open in the join handle until the client times out.
+        stream
+    });
+    let provider = Provider::new(&config(Protocol::OpenAi, &url), None).unwrap();
+    let client = client(Duration::from_secs(1), None, None).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(3), provider.complete(&client, "hello"))
+        .await
+        .expect("client did not enforce its response timeout")
+        .unwrap_err();
+    drop(server.join().unwrap());
+    let failure = error.downcast_ref::<RequestError>().unwrap();
+    assert_eq!(*failure, RequestError::Timeout);
+    assert!(failure.retryable());
+    assert_eq!(
+        provider.status(),
+        ProviderStatus::ServiceError(Some(RequestError::Timeout))
+    );
+    let message = format!("{error:#}");
+    assert!(message.contains("超时"));
+    assert!(!message.contains("private-body"));
+    assert!(!message.contains(&url));
 }
 
 #[test]

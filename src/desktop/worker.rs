@@ -136,19 +136,12 @@ pub(super) fn start(
                                         &probe.apps,
                                         probe.kind,
                                         &probe.identity,
-                                        || {
-                                            probe.ready.store(true, Ordering::Release);
-                                        },
+                                        || probe.mark_ready(&output),
                                     )
                                 });
                             probe.failed.store(result.is_err(), Ordering::Release);
                             preview = Some((id, result));
-                            probe.ready.store(true, Ordering::Release);
-                            if probe.trigger_pending.swap(false, Ordering::AcqRel) {
-                                unsafe {
-                                    PostThreadMessageW(probe.thread, events::TRIGGER, 0, 0);
-                                }
-                            }
+                            probe.mark_ready(&output);
                             #[cfg(test)]
                             match probe.kind {
                                 PreviewKind::Selection => {

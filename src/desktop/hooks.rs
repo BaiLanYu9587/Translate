@@ -21,6 +21,42 @@ pub(super) struct HookState {
     pub(super) thread: u32,
 }
 
+impl HookState {
+    fn new(settings: Arc<RwLock<Settings>>, config: Hotkey) -> Result<Self> {
+        Ok(Self {
+            settings,
+            config,
+            taps: Taps::default(),
+            blocked: state::Blocked::default(),
+            pending: None,
+            probe: None,
+            draft_retry: None,
+            deferred_trigger: None,
+            early: None,
+            copy_late: false,
+            busy: false,
+            invalidated: None,
+            write_permission: None,
+            context_permission: None,
+            observer: pointer::Observer::start().context("无法启动输入框位置检查线程")?,
+            undo: undo::Keys::default(),
+            clock: Instant::now(),
+            thread: unsafe { GetCurrentThreadId() },
+        })
+    }
+
+    fn cancel_deferred(&mut self) {
+        if self.deferred_trigger.take().is_some() {
+            // No job was dispatched, so a worker Complete event will never reset this state.
+            self.busy = false;
+            self.invalidated = None;
+            self.probe = None;
+            self.early = None;
+            self.copy_late = false;
+        }
+    }
+}
+
 thread_local! {
     // Low-level and out-of-context WinEvent callbacks run on the installing message-loop thread.
     static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
@@ -166,6 +202,7 @@ pub(super) unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lp
                     // A reload must not lose a physical release or count a held key as a tap.
                     state.taps.cancel_space(down);
                     state.blocked.reset();
+                    state.cancel_deferred();
                     state.probe = None;
                     return;
                 };
@@ -206,11 +243,7 @@ pub(super) unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lp
                     let focus = Focus::capture();
                     // If draft probing is still running, defer the trigger until the
                     // preview worker has a ready result instead of forcing copy-only.
-                    if let Some(probe) = state
-                        .probe
-                        .as_ref()
-                        .filter(|probe| !probe.ready.load(Ordering::Acquire))
-                    {
+                    if state.probe.as_ref().is_some_and(|probe| probe.defer_trigger()) {
                         let pending = Pending {
                             task,
                             revision: input_revision(),
@@ -222,15 +255,6 @@ pub(super) unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lp
                         state.draft_retry = None;
                         state.taps.reset();
                         state.busy = true;
-                        probe.trigger_pending.store(true, Ordering::Release);
-                        if probe.ready.load(Ordering::Acquire)
-                            && probe.trigger_pending.swap(false, Ordering::AcqRel)
-                            && unsafe { PostThreadMessageW(state.thread, events::TRIGGER, 0, 0) }
-                                == 0
-                        {
-                            state.deferred_trigger = None;
-                            state.busy = false;
-                        }
                     } else {
                         // The next hook callback can precede the posted TRIGGER message.
                         let early = state.early.take();
@@ -287,7 +311,7 @@ pub(super) unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lp
                         && probe.matches(focus, &settings.auto_replace_apps, sequence)
                     {
                         if probe.copying() {
-                            if probe.ready.load(Ordering::Acquire) {
+                            if probe.ready() {
                                 if !probe.failed.load(Ordering::Relaxed) {
                                     return;
                                 }
@@ -318,13 +342,13 @@ pub(super) unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lp
                                 &settings.auto_replace_apps,
                                 sequence,
                                 PreviewKind::Host(now),
-                                state.thread,
                             )
                         });
-                    if state.probe.is_some() {
-                        unsafe {
-                            PostThreadMessageW(state.thread, events::PREVIEW, 0, 0);
-                        }
+                    if state.probe.is_some()
+                        && unsafe { PostThreadMessageW(state.thread, events::PREVIEW, 0, 0) } == 0
+                    {
+                        // No worker can ever complete this preview. Fall back to copy-only.
+                        state.probe = None;
                     }
                 }
             });
@@ -353,9 +377,7 @@ pub(super) unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lp
                 if state.probe.as_ref().is_some_and(|probe| probe.copying()) {
                     state.probe = None;
                 }
-                if state.pending.is_none() && state.deferred_trigger.take().is_some() {
-                    state.busy = false;
-                }
+                state.cancel_deferred();
                 state.taps.reset();
                 state.blocked.reset();
             });
@@ -432,9 +454,7 @@ fn invalidate_input(reason: &'static str) {
     advance_revision(reason);
     change_hook_state(|state| {
         state.probe = None;
-        if state.pending.is_none() && state.deferred_trigger.take().is_some() {
-            state.busy = false;
-        }
+        state.cancel_deferred();
         state.taps.reset();
         state.blocked.reset();
     });
@@ -521,29 +541,8 @@ pub(super) struct Hooks {
 
 impl Hooks {
     pub(super) fn install(settings: Arc<RwLock<Settings>>, config: Hotkey) -> Result<Self> {
-        let observer = pointer::Observer::start().context("无法启动输入框位置检查线程")?;
-        HOOK_STATE.with(|slot| {
-            *slot.borrow_mut() = Some(HookState {
-                settings,
-                config,
-                taps: Taps::default(),
-                blocked: state::Blocked::default(),
-                pending: None,
-                probe: None,
-                draft_retry: None,
-                deferred_trigger: None,
-                early: None,
-                copy_late: false,
-                busy: false,
-                invalidated: None,
-                write_permission: None,
-                context_permission: None,
-                observer,
-                undo: undo::Keys::default(),
-                clock: Instant::now(),
-                thread: unsafe { GetCurrentThreadId() },
-            });
-        });
+        let state = HookState::new(settings, config)?;
+        HOOK_STATE.with(|slot| *slot.borrow_mut() = Some(state));
         let mut hooks = Self {
             keyboard: null_mut(),
             mouse: null_mut(),
@@ -630,4 +629,61 @@ pub(super) fn finish_hook_job() {
         state.deferred_trigger = None;
         state.taps.reset();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_preview_cannot_revive_or_invalidate_the_next_gesture() -> Result<()> {
+        let hotkey = Hotkey {
+            taps: 3,
+            interval_ms: 300,
+            cooldown_ms: 0,
+            mouse_top_exclusion_px: 0,
+            show_progress: false,
+            progress: Default::default(),
+        };
+        let settings = Arc::new(RwLock::new(Settings::new(hotkey, &[])));
+        let mut state = HookState::new(settings.clone(), hotkey)?;
+        let focus = Focus { foreground: 1, focused: 2, thread: 3, process: 4 };
+        let rules = &settings.read().unwrap().auto_replace_apps;
+        let first = Probe::new(focus, rules, 1, PreviewKind::Host(10));
+        let second = Probe::new(focus, rules, 2, PreviewKind::Host(20));
+        let gesture = |sequence| Pending {
+            task: Task::default(),
+            revision: input_revision(),
+            clipboard_sequence: sequence,
+            focus: None,
+            show_progress: false,
+        };
+        assert!(first.defer_trigger());
+        state.probe = Some(first.clone());
+        state.deferred_trigger = Some(gesture(1));
+        state.busy = true;
+        HOOK_STATE.with(|slot| *slot.borrow_mut() = Some(state));
+        invalidate_input("焦点改变");
+        change_hook_state(|state| {
+            assert!(!state.busy && state.invalidated.is_none());
+            assert!(state.probe.is_none());
+            assert!(second.defer_trigger());
+            state.probe = Some(second.clone());
+            state.deferred_trigger = Some(gesture(2));
+            state.busy = true;
+        });
+        let (jobs, rx) = mpsc::channel();
+        let mut active = None;
+        message_loop::trigger(&settings, &jobs, &mut active, Some(Arc::downgrade(&first)))?;
+        assert!(active.is_none() && rx.try_recv().is_err());
+        let (sender, results) = mpsc::channel();
+        let output = WorkerOutput { name: "预采集", sender, stop: Arc::new(Stop::new()) };
+        second.mark_ready(&output);
+        let WorkerEvent::PreviewReady(id) = results.try_recv()? else { panic!("未唤醒等待的手势") };
+        message_loop::trigger(&settings, &jobs, &mut active, Some(id))?;
+        assert!(matches!(rx.try_recv(), Ok(Work::Translate(job)) if job.clipboard_sequence == 2));
+        assert!(rx.try_recv().is_err());
+        HOOK_STATE.with(|slot| slot.borrow_mut().take());
+        Ok(())
+    }
 }

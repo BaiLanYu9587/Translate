@@ -29,7 +29,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
@@ -253,14 +253,34 @@ struct Probe {
     apps: AllowedApps,
     sequence: u32,
     kind: PreviewKind,
-    thread: u32,
     identity: std::sync::OnceLock<Box<[i32]>>,
-    ready: AtomicBool,
+    state: AtomicU8,
     failed: AtomicBool,
-    trigger_pending: AtomicBool,
 }
 
 impl Probe {
+    const PROBING: u8 = 0;
+    const WAITING: u8 = 1;
+    const READY: u8 = 2;
+
+    fn ready(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::READY
+    }
+
+    // Arm the wait and observe completion in a single atomic operation. A slow
+    // preview either wakes this trigger or was already ready when it fired.
+    fn defer_trigger(&self) -> bool {
+        self.state
+            .compare_exchange(Self::PROBING, Self::WAITING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn mark_ready(self: &Arc<Self>, output: &WorkerOutput) {
+        if self.state.swap(Self::READY, Ordering::AcqRel) == Self::WAITING {
+            output.send(WorkerEvent::PreviewReady(Arc::downgrade(self)));
+        }
+    }
+
     fn copying(&self) -> bool {
         !matches!(self.kind, PreviewKind::Host(_))
     }
@@ -273,27 +293,19 @@ impl Probe {
     // capture() still compares the live UIA element and reads the actual draft.
     fn reusable_host(&self, now: u64) -> bool {
         matches!(self.kind, PreviewKind::Host(at) if now.saturating_sub(at) <= 1500)
-            && self.ready.load(Ordering::Acquire)
+            && self.ready()
             && self.identity.get().is_some()
     }
 
-    fn new(
-        focus: Focus,
-        apps: &AllowedApps,
-        sequence: u32,
-        kind: PreviewKind,
-        thread: u32,
-    ) -> Arc<Self> {
+    fn new(focus: Focus, apps: &AllowedApps, sequence: u32, kind: PreviewKind) -> Arc<Self> {
         Arc::new(Self {
             focus,
             apps: Arc::clone(apps),
             sequence,
             kind,
-            thread,
             identity: std::sync::OnceLock::new(),
-            ready: AtomicBool::new(false),
+            state: AtomicU8::new(Self::PROBING),
             failed: AtomicBool::new(false),
-            trigger_pending: AtomicBool::new(false),
         })
     }
 }
@@ -329,7 +341,7 @@ fn intent(
         if !Arc::ptr_eq(&probe.apps, apps) {
             return Err(RULES_CHANGED);
         }
-        if !probe.ready.load(Ordering::Acquire) {
+        if !probe.ready() {
             return Err(NO_PREVIEW);
         }
         if probe.copying() && probe.sequence != clipboard::sequence() {
@@ -381,6 +393,7 @@ struct EditRequest {
 }
 
 enum WorkerEvent {
+    PreviewReady(std::sync::Weak<Probe>),
     Authorize(mpsc::Sender<()>),
     Arm(Option<Arc<undo::Scope>>),
     Complete,

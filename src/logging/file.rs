@@ -77,22 +77,29 @@ impl FileState {
 
 impl LogFile {
     fn open(&mut self) -> io::Result<()> {
-        if self.file.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&self.path)?;
-            self.bytes = file.metadata()?.len();
-            self.file = Some(file);
-            if self.bytes == 0 {
-                self.info_count = 0;
-                self.other_count = 0;
-                self.detail_count = 0;
-            } else {
-                self.cleanup_locked()?;
-            }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&self.path)?;
+        let metadata = file.metadata()?;
+        // Always write through the current path, even if a replacement has the same size.
+        let previous = self.file.replace(file);
+        if let Some(previous) = previous
+            && metadata.len() == self.bytes
+            && let Ok(old) = previous.metadata()
+            && same_log(&old, &metadata)
+        {
+            return Ok(());
+        }
+        self.bytes = metadata.len();
+        if self.bytes == 0 {
+            self.info_count = 0;
+            self.other_count = 0;
+            self.detail_count = 0;
+        } else {
+            self.cleanup_locked()?;
         }
         Ok(())
     }
@@ -134,11 +141,6 @@ impl LogFile {
 
     fn append_locked(&mut self, line: &str, level: Level) -> io::Result<()> {
         self.open()?;
-        let disk_bytes = fs::metadata(&self.path)?.len();
-        if disk_bytes != self.bytes {
-            self.file.take();
-            self.open()?;
-        }
         if self.settings.max_bytes > 0
             && self.bytes > 0
             && self.bytes.saturating_add(line.len() as u64) > self.settings.max_bytes
@@ -186,6 +188,14 @@ impl LogFile {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let text = String::from_utf8_lossy(&bytes);
+        if let Some(first) = text.lines().next()
+            && entry_level(first).is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "日志文件格式不正确，拒绝覆盖",
+            ));
+        }
         let mut info = 0;
         let mut other = 0;
         let mut detail = 0;
@@ -230,6 +240,17 @@ impl LogFile {
         self.last_cleanup = Instant::now();
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn same_log(old: &fs::Metadata, new: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    old.dev() == new.dev() && old.ino() == new.ino()
+}
+
+#[cfg(not(unix))]
+fn same_log(old: &fs::Metadata, new: &fs::Metadata) -> bool {
+    matches!((old.created(), new.created()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn backup_path(path: &Path, number: usize) -> PathBuf {
@@ -336,6 +357,44 @@ mod tests {
         let state = FileState::new(&path, &Settings::default())?;
         assert_eq!((state.data.info_count, state.data.other_count), (1, 1));
         assert_eq!(tail(&path, 2)?, format!("{old}{recent}"));
+        Ok(())
+    }
+
+    #[test]
+    fn external_rotation_recreates_the_log_and_leaves_the_backup_alone() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("app.log");
+        let moved = dir.path().join("moved.log");
+        let mut state = FileState::new(&path, &Settings::default())?;
+        let first = entry("INFO", "first");
+        state.append(&first, Level::Info)?;
+        fs::rename(&path, &moved)?;
+        let next = entry("ERROR", "second");
+        state.append(&next, Level::Error)?;
+        assert_eq!(fs::read_to_string(moved)?, first);
+        assert_eq!(fs::read_to_string(path)?, next);
+        assert_eq!((state.data.info_count, state.data.other_count), (0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn external_replacement_receives_appends_even_at_the_same_size() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("app.log");
+        let moved = dir.path().join("moved.log");
+        let mut state = FileState::new(&path, &Settings::default())?;
+        let first = entry("INFO", "first");
+        state.append(&first, Level::Info)?;
+        fs::rename(&path, &moved)?;
+        let replacement = entry("INFO", "other");
+        fs::write(&path, &replacement)?;
+        let next = entry("INFO", "next");
+        state.append(&next, Level::Info)?;
+        assert_eq!(fs::read_to_string(moved)?, first);
+        assert_eq!(fs::read_to_string(&path)?, replacement + &next);
+        fs::write(&path, "unrelated data")?;
+        assert!(state.append(&next, Level::Info).is_err());
+        assert_eq!(fs::read_to_string(path)?, "unrelated data");
         Ok(())
     }
 

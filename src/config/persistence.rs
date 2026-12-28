@@ -150,7 +150,10 @@ pub(crate) fn set_field(
         } else {
             "\n"
         };
-        text.insert_str(0, &format!("{key} = {value}{line_end}"));
+        // TOML spans already include the BOM; only insertion needs an offset.
+        const BOM: &str = "\u{feff}";
+        let start = if text.starts_with(BOM) { BOM.len() } else { 0 };
+        text.insert_str(start, &format!("{key} = {value}{line_end}"));
     }
 }
 
@@ -217,6 +220,25 @@ mod tests {
         let error = save_primary_language(&path, Lang::Eng).unwrap_err();
         assert!(!format!("{error:#}").contains("private-test-value"));
         assert_eq!(fs::read_to_string(path)?, invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn inserting_then_updating_mode_preserves_file_prefix_and_line_endings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        for (prefix, newline) in [("\u{feff}", "\r\n"), ("", "\n")] {
+            let body = format!("# 保留{newline}direction_detection = true");
+            fs::write(&path, format!("{prefix}{body}"))?;
+            for mode in [9, 2] {
+                save_value(&path, "mode", mode)?;
+                assert_eq!(
+                    fs::read_to_string(&path)?,
+                    format!("{prefix}mode = {mode}{newline}{body}")
+                );
+                assert_eq!(Config::load(&path)?.mode, mode);
+            }
+        }
         Ok(())
     }
 

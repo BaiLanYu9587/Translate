@@ -379,9 +379,14 @@ impl Provider {
             bail!("翻译服务响应超过大小限制");
         }
         let mut bytes = Vec::with_capacity(length.unwrap_or(0) as usize);
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            app_log!(debug, "读取服务响应失败：类别=响应体读取");
-            RequestError::Read
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            let failure = if error.is_timeout() {
+                RequestError::Timeout
+            } else {
+                RequestError::Read
+            };
+            app_log!(debug, "读取服务响应失败：{failure}");
+            failure
         })? {
             if chunk.len() > MAX_RESPONSE_BYTES as usize - bytes.len() {
                 app_log!(debug, "拒绝服务响应：类别=实际大小超限");

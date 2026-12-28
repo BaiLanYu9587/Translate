@@ -16,9 +16,13 @@ fn preview_hint_requires_a_fresh_identity_matching_editor_rules_and_copy() {
         thread: 4,
     };
     let rules = Arc::new(input_rules::Rules::new(&[]));
-    let probe = Probe::new(focus, &rules, 9, PreviewKind::Host(100), 0);
+    let probe = Probe::new(focus, &rules, 9, PreviewKind::Host(100));
+    let (sender, receiver) = mpsc::channel();
+    let output = WorkerOutput { name: "预采集", sender, stop: Arc::new(Stop::new()) };
     assert!(!probe.reusable_host(101));
-    probe.ready.store(true, Ordering::Release);
+    probe.mark_ready(&output);
+    assert!(!probe.defer_trigger());
+    assert!(receiver.try_recv().is_err());
     assert!(!probe.reusable_host(102));
     probe.identity.set(Box::new([42])).unwrap();
     assert!(probe.reusable_host(103));
@@ -34,9 +38,13 @@ fn preview_hint_requires_a_fresh_identity_matching_editor_rules_and_copy() {
         9
     ));
     assert!(!probe.matches(Some(focus), &Arc::new(input_rules::Rules::new(&[])), 9));
-    let copy = Probe::new(focus, &rules, 9, PreviewKind::Selection, 0);
+    let copy = Probe::new(focus, &rules, 9, PreviewKind::Selection);
     copy.identity.set(Box::new([42])).unwrap();
-    copy.ready.store(true, Ordering::Release);
+    assert!(copy.defer_trigger());
+    copy.mark_ready(&output);
+    copy.mark_ready(&output);
+    assert!(matches!(receiver.try_recv(), Ok(WorkerEvent::PreviewReady(id)) if id.ptr_eq(&Arc::downgrade(&copy))));
+    assert!(receiver.try_recv().is_err());
     assert!(!copy.reusable_host(100));
 }
 

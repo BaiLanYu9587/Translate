@@ -335,6 +335,11 @@ mod tests {
                 format!("auto_detect = true\r\n{body}"),
                 format!("auto_detect = false\r\n{body}"),
             ),
+            (
+                format!("\u{feff}{body}"),
+                format!("\u{feff}auto_detect = true\r\n{body}"),
+                format!("\u{feff}auto_detect = false\r\n{body}"),
+            ),
         ] {
             fs::write(&path, source)?;
             for (enabled, expected) in [(true, enabled_text), (false, disabled_text)] {
