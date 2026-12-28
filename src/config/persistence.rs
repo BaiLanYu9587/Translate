@@ -40,9 +40,7 @@ impl Config {
             options.bind_paths(base_dir(path), &config.storage)?;
         }
         if let Some(rules) = &config.quality_rules {
-            let rules = serde_yaml::to_value(rules)
-                .map_err(|_| anyhow::anyhow!("质量规则格式无效"))?;
-            config.quality = quality::Settings::from_yaml(&rules, &rules)?;
+            config.quality = quality::Settings::from_toml(rules)?;
         }
         config.validate()?;
         Ok(config)
