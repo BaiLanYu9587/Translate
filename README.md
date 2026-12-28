@@ -7,6 +7,8 @@
 - 使用语言检测、会话上下文、内存与 SQLite 缓存，并对译文进行质量检查。
 - 支持安全回填，以及在原输入框撤销和重做本次翻译。
 
+[快速开始](#快速开始) · [主语言与翻译方向](#主语言与翻译方向) · [输入框回填](#输入框回填) · [项目架构](#项目架构) · [开发与构建](#开发与构建)
+
 ## 快速开始
 
 从 [Releases](https://github.com/BaiLanYu9587/Translate/releases/latest) 的 **Assets** 下载 [`space-translate.exe`](https://github.com/BaiLanYu9587/Translate/releases/latest/download/space-translate.exe)。直接运行 EXE，无需解压或安装编译工具。
@@ -28,7 +30,7 @@
 .\space-translate.exe --config .\config\imported.toml run
 ```
 
-回填规则从主配置旁的 `input_boxes.toml` 读取。显式指定主配置时，后续命令继续使用同一个 `--config` 路径。
+回填规则从主配置旁的 `input_boxes.toml` 读取。显式指定主配置时，后续命令继续使用同一个 `--config` 路径。可对照[主配置示例](config.example.toml)和[回填规则示例](input_boxes.example.toml)编辑。控制台保存模式、主语言或回填开关时会保留原文件的 UTF-8 BOM 和换行格式。
 
 ### 主语言与翻译方向
 
@@ -41,7 +43,7 @@
 
 ### 模型与思考参数
 
-每个 `[[providers]]` 定义一个模型。把模型自己的扩展字段放在其下方的 `[providers.params]`，不影响其他模型。例如 OpenRouter：
+每个 `[[providers]]` 定义一个模型。`protocol` 填接口协议（`openai`、`anthropic` 或 `gemini`），不是服务商名称。`api_key`、`key_env` 和 `credential_name` 必须写在 `[providers.params]` 之前；误放进参数表会在加载时被拒绝，不会随请求正文发送。下面以 OpenRouter 的 OpenAI 兼容接口为例：
 
 ```toml
 [[providers]]
@@ -58,7 +60,7 @@ temperature = 0.2
 
 参数名称以实际服务商和模型为准。OpenAI 兼容接口可配置 `reasoning_effort` 或 `max_completion_tokens`；Gemini 原生协议可配置 `thinking_config = { thinking_budget = 0 }`；Anthropic 原生协议可配置 `thinking = { type = "disabled" }`。不要把不同协议的例子混在同一个模型里。程序管理模型名、消息和流式开关，其他支持的字段按模型发送。
 
-密钥填在同一段的 `api_key`；旧配置没有该行时，在 `[providers.params]` 之前补上。只填密钥原值，不加 `Bearer `。留空时先查可选的 `key_env` 环境变量，再查 `key set <提供商名>` 保存的 Windows 凭据。若配置了相同的 `credential_name`，模型会共用凭据；本地中转与官方接口应使用不同凭据。不要提交含明文密钥的文件。
+`api_key` 只填密钥原值，不加 `Bearer `。留空时先查可选的 `key_env` 环境变量，再查 `key set <提供商名>` 保存的 Windows 凭据。若配置了相同的 `credential_name`，模型会共用凭据；本地中转与官方接口应使用不同凭据。不要提交含明文密钥的文件。
 
 `base_url` 填服务商给出的 API 地址；例如 OpenAI 兼容基础地址 `https://api.example.com/v1` 会自动补 `/chat/completions`，提供完整接口地址时不重复拼接。如果地址指向本地中转，HTTP 401 时检查中转要求的客户端密钥及它的上游认证；模型名称不会决定请求发往哪家服务。
 
@@ -120,7 +122,7 @@ redo_enabled = true
 
 翻译质量的通过条件由 `quality.translation_quality` 下的两个阈值表控制：`quality_score_thresholds.average` 是最低分（0–1），`quality_issue_count_thresholds.average` 是拒绝译文的问题数下限（正整数）。旧配置可保留 `poor`：分数不得高于 `average`，问题数不得低于 `average`。两个表中的其他字段会报错，不再静默忽略。
 
-- 核心按「语言检测 → 窗口历史与提示词 → 内存/SQLite 缓存 → 模型请求和退避 → 质量判断 → 复制译文并尝试安全回填」执行。质量检查使用语言组/语言对规则、译文长度、近似复述、重复、残留文字和标签；不合格时尝试下一个模型。
+- `runtime.retry.attempts` 是每个模型的总尝试次数，包含首次请求，默认 `1`。连接失败、请求超时（包括收到响应头后读取正文超时）、HTTP 408、429 和 5xx 可按配置重试。HTTP 401 不重试当前模型。若请求失败或译文未通过质量检查，程序会尝试下一个已配置模型。
 - 剪贴板暂被占用时，后台最多等 2 秒；重新复制会取消旧译文。提交前限时确认旧剪贴板所有者仍有响应；若无响应，不清空剪贴板。退出不等待读取或翻译；若提交已经开始，会提示等待提交或恢复，这一步没有固定退出时限。清空后若取消或写入失败，会尝试恢复原文纯文本，不自动回填；无法恢复富文本、图片或其他格式。
 - 启动后直接列出全部翻译模式，`>` 标出当前模式。输入编号（例如 `8` 或 `9`）按回车切换。小窗口会精简提示，模式名称保留完整；窗口放不下时可向上滚动查看。连续切换时原位更新菜单；窗口尺寸变化、出现其他输出或无法核实菜单和输入行时，在下方重新显示，不清屏。
 - 自定义模式优先显示 `name`。内置模式仅修改提示词使用的英文名称或默认语言时，保留原有简称；自定义语言名称或风格则按配置显示。
@@ -129,7 +131,7 @@ redo_enabled = true
 - 控制台中的 `check` 和 `network` 在后台运行，不占用翻译引擎；检查期间仍可切模式和退出。同一时间只运行一个诊断。诊断显示的主机名不写入日志。命令行 `network` 在已配置的 TCP 目标全部无法连接时返回失败；这不代表本地网关不可用，API 认证请用 `check` 验证。
 - 普通日志显示本地时间（毫秒）、级别、模块、函数和源码行号。同一次翻译、回填及之后的撤销和重做共用任务号，例如 `[T003]`。编号每次启动重新计数。输入 `s` 查看当前日志级别。
 - 排查撤销：输入 `debug on`，重新翻译，在原输入框按 `Ctrl+Z`，再输入 `logs 100`，按同一任务号查看回填授权、记录是否建立、失效原因及写入结果。若要查看预检查、控件身份、匹配策略等更细的决策，用 `debug trace`。结束后输入 `debug off`。剪贴板读取和输入框识别可并行，耗时不能直接相加。
-- 详细日志同时显示并写入 `logs/app.log`。命令只对本次运行生效，重载后按配置恢复。`[logging]` 的 `level` 可设为 `"info"`、`"debug"` 或 `"trace"`，默认 `"info"`。`detail_max` 默认保留最近 1000 条 DEBUG/TRACE，不占用 INFO 和警告/错误的条数配额。
+- 详细日志同时显示并写入 `logs/app.log`。运行中移走日志文件后，程序会在下次写入时重新创建。`debug` 命令只对本次运行生效，重载后按配置恢复。`[logging]` 的 `level` 可设为 `"info"`、`"debug"` 或 `"trace"`，默认 `"info"`。`detail_max` 默认保留最近 1000 条 DEBUG/TRACE，不占用 INFO 和警告/错误的条数配额。
 - 不记录原文、译文、提示词正文、密钥、窗口标题或普通按键。日志在后台写入，输出过慢导致队列满时会跳过部分记录并提示数量。正常退出会等待已排队的日志写完；强制结束进程可能丢失末尾记录。
 - 重新复制会中断旧的网络等待和重试，不用等到模型超时。已发送的请求仍可能计费。切换焦点或继续输入只取消回填，不取消复制译文。`hotkey.cooldown_ms` 控制热键冷却（毫秒），`runtime.min_request_interval` 控制请求间隔（秒）。
 - 翻译历史和回填授权分别判断。翻译触发时，优先使用 Windows UI Automation 能确认的、包含当前输入框的选中标签或列表项；同一会话重建输入框时可继续复用。否则仅在当前编辑器身份和可区分的窗口标题都可确认时启用历史。通用窗口标题、焦点变化或身份不确定时，本次不使用历史，翻译仍正常进行。不搜索整个控件树，也不读取聊天记录。
@@ -143,9 +145,56 @@ redo_enabled = true
 - 数据库旁的 `.generation` 文件仅保存清除标记，不含原文或译文。共用数据库的进程通过它同步清除操作，正常的内存命中不查 SQLite。请勿在运行时删除、替换或编辑此文件。如需迁移缓存，请退出所有实例后复制数据库，标记文件会自动重建。
 - 翻译时进度环显示在鼠标指针正右侧，圆心与指针尖端水平对齐。右侧空间不足时移到左侧，上下边缘自动避让。尺寸和间距按指针所在显示器的 DPI 缩放。
 
+## 项目架构
+
+项目编译为一个 Windows x64 可执行文件。[`main.rs`](src/main.rs) 解析命令并加载配置。默认的 `run` 启动控制台和桌面监听；`translate` 复用同一个翻译引擎，从参数或标准输入读取原文，向标准输出写入译文，不操作剪贴板。要区分模型问题和回填问题，可以先在 EXE 所在目录运行 `.\space-translate.exe translate "你好"`（未命中缓存时可能计费）。
+
+### 一次桌面翻译
+
+```mermaid
+flowchart TD
+    A[空格连按触发] --> B[读取剪贴板并记录版本]
+    A --> C[核实输入框和会话范围]
+    B --> D[判断翻译方向，结合可用历史生成提示词]
+    C --> D
+    D --> E{缓存命中且复核通过？}
+    E -->|是| F[取得译文]
+    E -->|否| G[请求候选模型]
+    G --> H{响应和译文合格？}
+    H -->|是| F
+    H -->|否，还有候选| G
+    H -->|否，候选耗尽| I[保留剪贴板，仅在能确认原选区被覆盖时恢复原文]
+    F --> J{剪贴板仍是原版本？}
+    J -->|否| K[保留新内容，不写入输入框]
+    J -->|是| L[复制译文]
+    L --> M{回填授权、焦点和替换范围仍有效？}
+    M -->|是| N[定向写入输入框]
+    M -->|否| O[仅复制，允许手动粘贴]
+```
+
+**翻译、会话历史和回填分别判断。** 无法确定会话时，本次不携带历史；无法确认输入框时，仍可翻译并复制。重新复制会取消旧请求，而切换焦点主要影响回填，不会把译文写到新窗口。
+
+### 源码导航
+
+| 要查的问题 | 入口与职责 |
+|---|---|
+| 启动失败、配置保存、旧版迁移 | [`config/`](src/config/) 校验并原子保存 TOML；[`upstream.rs`](src/upstream.rs) 读取[内置默认配置](src/upstream_defaults.toml)并迁移旧 YAML；[`credentials.rs`](src/credentials.rs) 管理 Windows 凭据。 |
+| 控制台命令和模式切换 | [`console/`](src/console/) 分别处理启动恢复、命令解析、会话状态、菜单和终端布局。 |
+| 热键触发、进度环、回填与撤销 | [`desktop.rs`](src/desktop.rs) 管理启动与退出；[`hooks.rs`](src/desktop/hooks.rs) 识别输入，[`message_loop.rs`](src/desktop/message_loop.rs) 调度事件，[`job.rs`](src/desktop/job.rs) 协调翻译和交付。选区定位、控件复查与撤销分别在 [`selection.rs`](src/desktop/selection.rs)、[`edit_target.rs`](src/desktop/edit_target.rs)、[`undo.rs`](src/desktop/undo.rs)。 |
+| 方向识别、提示词与译文质量 | [`language.rs`](src/language.rs) 统一语言名称和代码；[`prompt.rs`](src/prompt.rs) 决定目标语言并渲染[默认模板](src/default_prompt.xml)或用户模板；[`quality/`](src/quality/) 负责语言检测、规则解析、相似度和评分。 |
+| 翻译调度与模型请求 | [`engine.rs`](src/engine.rs) 管理翻译生命周期；[`engine/`](src/engine/) 负责请求准备、缓存键、重试和模型回退；[`api/`](src/api/) 处理三种协议的参数、响应和错误分类。 |
+| 缓存和历史记录 | [`store.rs`](src/store.rs) 提供存储入口；[`store/`](src/store/) 管理内存缓存、SQLite、会话历史、异步写入及跨实例缓存失效。 |
+| 诊断和日志 | [`diagnostics.rs`](src/diagnostics.rs) 区分模型检查和网络探测；[`logging/`](src/logging/) 负责脱敏、文件轮换和日志读取。日志与历史文件通过 [`process_lock.rs`](src/process_lock.rs) 分别加锁。 |
+
+### 线程与数据边界
+
+- **桌面主线程**处理 Windows 消息、快捷键和进度环。界面事件与后台结果通过通道和[唤醒事件](src/desktop/events.rs)协调，键盘钩子不等待网络响应。
+- **翻译与回填线程**由 [`worker.rs`](src/desktop/worker.rs) 启动。`translation-model` 读取剪贴板并调用引擎；`translation-worker` 负责 UI Automation 控件、选区、回填和撤销。预采集尚未完成时，只有对应的就绪通知能唤醒等待中的翻译，旧通知不会触发下一次任务。
+- **本地数据**分开管理。`persist_context = false` 停止保存会话历史，也不会自动清理已有磁盘历史；它不关闭 SQLite 翻译缓存。要禁用磁盘译文缓存，在 `[storage]` 设置 `disk_entries = 0`。上传问题报告时，不要附带私有配置、凭据、缓存数据库或 `chat_contexts/`。
+
 ## 开发与构建
 
-推送到 `main` 后，GitHub Actions 会用 Rust 构建并验证 Windows x64 EXE，通过后自动发布到 Releases。也可在 **Actions → Windows x64 EXE → Run workflow** 选择 `main` 手动触发。发布时只上传 `space-translate.exe`，不生成 ZIP。
+推送到 `main` 后，[GitHub Actions 工作流](.github/workflows/windows-exe.yml) 会运行[发布脚本](build-release.ps1)构建 Windows x64 EXE，再用 `--version` 验证启动，通过后自动发布到 Releases。这一步不运行完整回归测试。也可在 **Actions → Windows x64 EXE → Run workflow** 选择 `main` 手动触发。发布时只上传 `space-translate.exe`，不生成 ZIP。
 
 如需从源码在本机构建，使用 PowerShell 7 和 Windows x64 Rust 工具链（GNU 或 MSVC）：
 
@@ -163,7 +212,7 @@ pwsh -File .\build-release.ps1
 
 ## 使用限制
 
-短文本的语言判定可能不准确，可用翻译模式限定语言范围。窗口或控件不能可靠识别时，程序只复制译文，不强行回填。Windows UI Automation 无法将最后一次内容检查和写入合为一步；若同一输入框恰在两者之间被修改，仍有覆盖新内容的风险。
+短文本、专名或多语言混合句可能被误判。翻译模式决定对方语言和风格，不会排除第三语言；方向异常时先用 `s` 核对主语言和当前模式。窗口或控件不能可靠识别时，程序只复制译文，不强行回填。Windows UI Automation 无法将最后一次内容检查和写入合为一步；若同一输入框恰在两者之间被修改，仍有覆盖新内容的风险。
 
 ## 许可证
 
