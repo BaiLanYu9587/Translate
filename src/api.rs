@@ -45,6 +45,17 @@ pub(crate) struct ProviderConfig {
     pub credential_name: Option<String>,
 }
 
+impl ProviderConfig {
+    pub(crate) fn validate_params(&self) -> Result<()> {
+        for field in ["api_key", "key_env", "credential_name"] {
+            if self.params.contains_key(field) {
+                bail!("认证字段 {field} 应写在 [[providers]] 下，不能写在 [providers.params] 下");
+            }
+        }
+        Ok(())
+    }
+}
+
 fn deserialize_api_key<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
@@ -139,6 +150,7 @@ pub(crate) fn client(
 
 impl Provider {
     pub(crate) fn new(config: &ProviderConfig, key: Option<&str>) -> Result<Self> {
+        config.validate_params()?;
         crate::config::validate_provider_name(&config.name).map_err(|error| {
             app_log!(debug, "提供商配置拒绝：类别=名称格式");
             error

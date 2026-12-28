@@ -556,7 +556,8 @@ fn file_history_expiry_is_lazy_and_does_not_discard_a_newer_memory_turn() -> Res
     let root = tempfile::tempdir()?;
     let cfg = root.path().join("config.toml");
     crate::config::init(&cfg)?;
-    let config = crate::config::Config::load(&cfg)?;
+    let mut config = crate::config::Config::load(&cfg)?;
+    config.storage.persist_context = true;
     let mut store = Store::new(root.path(), &config.storage, config.upstream.as_ref())?;
     let direction = crate::prompt::direction("你好", config.mode(1)?, &config.quality);
     store.remember([1; 32], true, "old", "translation", direction)?;
@@ -627,7 +628,8 @@ fn window_instance_history_never_touches_disk_even_with_persistence_enabled() ->
     let root = tempfile::tempdir()?;
     let cfg = root.path().join("config.toml");
     crate::config::init(&cfg)?;
-    let config = crate::config::Config::load(&cfg)?;
+    let mut config = crate::config::Config::load(&cfg)?;
+    config.storage.persist_context = true;
     let open = || Store::new(root.path(), &config.storage, config.upstream.as_ref());
     let mut store = open()?;
     let direction = crate::prompt::direction("안녕하세요", config.mode(9)?, &config.quality);
@@ -646,7 +648,8 @@ fn owned_history_keeps_recorded_languages_and_cleanup_spares_unowned_files() -> 
     let root = tempfile::tempdir()?;
     let cfg = root.path().join("config.toml");
     crate::config::init(&cfg)?;
-    let config = crate::config::Config::load(&cfg)?;
+    let mut config = crate::config::Config::load(&cfg)?;
+    config.storage.persist_context = true;
     let mut store = Store::new(root.path(), &config.storage, config.upstream.as_ref())?;
     let key = [1; 32];
     let path = store.context_path(&key).unwrap();

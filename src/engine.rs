@@ -215,10 +215,8 @@ impl Engine {
         self.diagnostics.run_sync(Kind::Check)
     }
 
-    pub(crate) fn network_diagnostics(&self) {
-        if self.diagnostics.run_sync(Kind::Network).is_err() {
-            app_log!(warn, "网络诊断失败");
-        }
+    pub(crate) fn network_diagnostics(&self) -> Result<()> {
+        self.diagnostics.run_sync(Kind::Network)
     }
 
     pub(crate) fn translate(
@@ -245,14 +243,19 @@ impl Engine {
         shared: &Mutex<Self>,
         mode: &std::sync::atomic::AtomicU16,
         source: &str,
-        window: Option<Conversation<'_>>,
+        window: Option<(&str, &str)>,
         mut cancellation: Cancellation<'_>,
     ) -> Result<String> {
         let mut engine = shared.lock().unwrap();
         engine.active_desktop = None;
         ensure!((cancellation.current)(), "翻译已取消");
-        // Reload publishes the new mode and replaces the engine under this same lock.
+        // A reload must not mix an old history policy with a new mode or store.
         engine.config.mode = mode.load(std::sync::atomic::Ordering::Acquire);
+        let window = window.map(|(identity, title)| Conversation {
+            identity,
+            title,
+            persistent: engine.config.storage.persist_context,
+        });
         let plan = engine.prepare(source, window)?;
         let text = if plan.cached.is_some() {
             None

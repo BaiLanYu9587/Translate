@@ -56,7 +56,16 @@ impl Settings {
         } else {
             None
         };
-        if let Some(lang) = script {
+        // A name in another script shouldn't outweigh a sentence. Count words, not
+        // bytes or letters: a long brand or identifier is still only one word.
+        let cjk = han + kana + hangul;
+        if let Some(lang) = script
+            && text
+                .split_whitespace()
+                .filter(|word| word.chars().any(|c| c.is_lowercase() || c.is_uppercase()))
+                .nth(cjk.max(3))
+                .is_none()
+        {
             let feature = p.feature(lang);
             let mixed_han = lang == Lang::Cmn && han > 0 && kana + hangul > 0;
             if mixed_han || feature.is_none_or(|f| f.matches(text)) {
@@ -175,7 +184,7 @@ fn short_language(text: &str) -> Option<Lang> {
         "hola" | "gracias" | "buenos días" => Some(Lang::Spa),
         "obrigado" | "obrigada" => Some(Lang::Por),
         "ciao" | "grazie" => Some(Lang::Ita),
-        _ if word.is_ascii()
+        _ if word.chars().all(|c| c.is_ascii() || super::is_han(c))
             && word
                 .split(|c: char| !c.is_ascii_alphabetic())
                 .filter(|w| {

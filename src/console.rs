@@ -62,18 +62,7 @@ pub(super) fn run(
         .context("无法启动控制台线程")?;
     let shutdown = engine.clone();
     let result = desktop::run(hotkey, stop, move |text, window, cancellation| {
-        let persistent = engine.lock().unwrap().config.storage.persist_context;
-        Engine::translate_shared(
-            &engine,
-            &mode,
-            text,
-            window.map(|(identity, title)| crate::engine::Conversation {
-                identity,
-                title,
-                persistent,
-            }),
-            cancellation,
-        )
+        Engine::translate_shared(&engine, &mode, text, window, cancellation)
     });
     diagnostic_stop.stop();
     if let Ok(engine) = shutdown.lock()

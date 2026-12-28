@@ -59,6 +59,7 @@ impl Config {
         self.mode(self.mode)?;
         let mut names = HashSet::new();
         for provider in &self.providers {
+            provider.validate_params()?;
             validate_provider_name(&provider.name)?;
             if let Some(name) = &provider.credential_name {
                 validate_provider_name(name)?;

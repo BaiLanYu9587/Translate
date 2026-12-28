@@ -243,7 +243,14 @@ impl Session {
             }
             Command::Clear(target) => self.confirm_delete(target),
             Command::ClearRecentContext => {
-                let key = self.idle()?.active_desktop_context();
+                let key = {
+                    let engine = self.idle()?;
+                    ensure!(
+                        !engine.config.storage.persist_context,
+                        "clear recent 仅适用于内存历史。当前已启用持久化，未删除任何记录。"
+                    );
+                    engine.active_desktop_context()
+                };
                 if let Some(key) = key {
                     self.confirm_delete(Delete::RecentContext(key));
                 } else {

@@ -471,7 +471,17 @@ mod tests {
         for (text, source) in [
             ("今天开心吗ㅋㅋㅋ", Lang::Cmn),
             ("Hello，你今天有空吗？", Lang::Cmn),
+            ("请用 Visual Studio Code 打开 error_code", Lang::Cmn),
             ("오늘 뭐해요ㅎㅎ", Lang::Kor),
+            (
+                "Can you please meet me in 北京 tomorrow afternoon?",
+                Lang::Eng,
+            ),
+            ("Please tell me where the 東京 office is located.", Lang::Eng),
+            (
+                "Pourriez-vous me dire où se trouve le bureau de 東京 demain matin ?",
+                Lang::Fra,
+            ),
             ("I love you ❤️", Lang::Eng),
             ("今日は元気ですか？", Lang::Jpn),
         ] {

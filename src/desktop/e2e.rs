@@ -1,6 +1,11 @@
 //! Private-window-station regression with native controls, real UIA and an isolated clipboard.
 //! The fixture supplies foreground, pointer hit testing and input packets without using the user's desktop.
+mod diagnostics;
+mod station;
+
 use super::*;
+use diagnostics::{TEST_LOG, assert_reason};
+use station::{PrivateStation, join_desktop};
 use std::{
     os::windows::io::AsRawHandle,
     path::PathBuf,
@@ -16,11 +21,8 @@ use windows_sys::{
                 OpenClipboard, SetClipboardData,
             },
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            StationsAndDesktops::*,
-            Threading::{
-                GetCurrentProcess, GetCurrentProcessId, QueryFullProcessImageNameW,
-                WaitForSingleObject,
-            },
+            StationsAndDesktops::HDESK,
+            Threading::{GetCurrentProcess, QueryFullProcessImageNameW, WaitForSingleObject},
         },
     },
     core::w,
@@ -38,35 +40,6 @@ const OTHER: &str = "Do not edit the new focus";
 const NEW_COPY: &str = "后来复制的内容 🧪";
 const UNICODE_TEXT: u32 = 13;
 const EM_SETREADONLY: u32 = 0x00CF;
-
-struct TestLog(std::sync::Mutex<String>);
-static TEST_LOG: TestLog = TestLog(std::sync::Mutex::new(String::new()));
-impl log::Log for TestLog {
-    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-        true
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if record.target().ends_with("::desktop::undo") && record.level() <= log::Level::Warn {
-            eprintln!("{}", record.args());
-        }
-        let message = record.args().to_string();
-        for private in [SOURCE, TRANSLATED, ORIGINAL, OTHER, NEW_COPY] {
-            assert!(!message.contains(private), "桌面日志泄漏输入内容");
-        }
-        if record.target().ends_with("::desktop") && record.level() <= log::Level::Info {
-            *self.0.lock().unwrap() = message;
-        }
-    }
-    fn flush(&self) {}
-}
-
-fn assert_reason(reason: &str) {
-    let line = TEST_LOG.0.lock().unwrap();
-    assert!(line.contains(reason), "期待原因 {reason}，实际日志 {line}");
-    for private in [SOURCE, TRANSLATED, ORIGINAL, OTHER] {
-        assert!(!line.contains(private));
-    }
-}
 
 struct Runtime {
     edit: usize,
@@ -222,7 +195,7 @@ pub(super) fn focused_child() -> Option<usize> {
 
 pub(super) fn join_fixture_desktop() {
     if let Some(fixture) = *FIXTURE.lock().unwrap() {
-        assert_ne!(unsafe { SetThreadDesktop(fixture.desktop as HDESK) }, 0);
+        join_desktop(fixture.desktop as HDESK);
     }
 }
 
@@ -238,6 +211,7 @@ fn set_focus(hwnd: HWND) {
 pub(super) fn completed() {
     RUNTIME.with(|slot| {
         if let Some(runtime) = slot.borrow().as_ref() {
+            TEST_LOG.complete();
             runtime.completed.send(()).unwrap();
         }
     });
@@ -857,7 +831,7 @@ impl Drop for ClipboardLock {
 fn delayed_external_owner(desktop: usize) -> (u32, thread::JoinHandle<()>) {
     let (ready, receive) = mpsc::channel();
     let owner = thread::spawn(move || unsafe {
-        assert_ne!(SetThreadDesktop(desktop as HDESK), 0);
+        join_desktop(desktop as HDESK);
         let hwnd = CreateWindowExW(
             0,
             w!("SpaceTranslate.Workflow"),
@@ -887,64 +861,6 @@ fn delayed_external_owner(desktop: usize) -> (u32, thread::JoinHandle<()>) {
 fn close_provider((thread, owner): (u32, thread::JoinHandle<()>)) {
     assert_ne!(unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) }, 0);
     owner.join().unwrap();
-}
-
-struct PrivateStation {
-    previous_station: HWINSTA,
-    previous_desktop: HDESK,
-    station: HWINSTA,
-    desktop: HDESK,
-}
-
-impl PrivateStation {
-    fn new() -> Self {
-        unsafe {
-            let previous_station = GetProcessWindowStation();
-            let previous_desktop = GetThreadDesktop(GetCurrentThreadId());
-            let name: Vec<_> = format!("SpaceTranslate.E2E.{}", GetCurrentProcessId())
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
-            let station = CreateWindowStationW(name.as_ptr(), 0, WINSTA_ALL_ACCESS as u32, null());
-            assert!(!station.is_null(), "无法创建独立测试窗口站");
-            let mut fixture = Self {
-                previous_station,
-                previous_desktop,
-                station,
-                desktop: null_mut(),
-            };
-            assert_ne!(SetProcessWindowStation(station), 0, "无法设置测试窗口站");
-            fixture.desktop = CreateDesktopW(
-                w!("Workflow"),
-                null(),
-                null(),
-                0,
-                DESKTOP_CREATEWINDOW
-                    | DESKTOP_HOOKCONTROL
-                    | DESKTOP_READOBJECTS
-                    | DESKTOP_WRITEOBJECTS
-                    | DESKTOP_ENUMERATE
-                    | DESKTOP_CREATEMENU,
-                null(),
-            );
-            assert!(!fixture.desktop.is_null(), "无法创建独立测试桌面");
-            assert_ne!(SetThreadDesktop(fixture.desktop), 0, "无法设置测试桌面");
-            fixture
-        }
-    }
-}
-
-impl Drop for PrivateStation {
-    fn drop(&mut self) {
-        unsafe {
-            SetProcessWindowStation(self.previous_station);
-            SetThreadDesktop(self.previous_desktop);
-            if !self.desktop.is_null() {
-                CloseDesktop(self.desktop);
-            }
-            CloseWindowStation(self.station);
-        }
-    }
 }
 
 struct Editors {
@@ -1049,14 +965,17 @@ impl Editors {
                 assert_ne!(SetForegroundWindow(editors.parent), 0);
                 SetFocus(editors.windows[0]);
             }
-            assert_ne!(
-                OpenClipboard(editors.windows[0]),
-                0,
-                "无法锁定专用测试剪贴板"
-            );
+            if OpenClipboard(editors.windows[0]) == 0 {
+                panic!("OpenClipboard 锁定测试剪贴板失败: {}", std::io::Error::last_os_error());
+            }
+            windows_sys::Win32::Foundation::SetLastError(0);
             let formats = CountClipboardFormats();
-            CloseClipboard();
+            let error = std::io::Error::last_os_error();
+            if CloseClipboard() == 0 {
+                panic!("CloseClipboard 失败: {}", std::io::Error::last_os_error());
+            }
             assert_eq!(formats, 0, "专用测试剪贴板必须为空；未修改已有剪贴板");
+            assert_eq!(error.raw_os_error(), Some(0), "CountClipboardFormats: {error}");
         }
         editors
     }
@@ -1133,7 +1052,7 @@ fn workflow(isolated: bool, quit_at: Option<Checkpoint>) {
     };
     let worker = thread::spawn(move || {
         if let Some(desktop) = desktop {
-            assert_ne!(unsafe { SetThreadDesktop(desktop as HDESK) }, 0);
+            join_desktop(desktop as HDESK);
         }
         let editors = Editors::new(isolated);
         let edit = editors.windows[0];
@@ -1213,7 +1132,7 @@ fn workflow(isolated: bool, quit_at: Option<Checkpoint>) {
         assert!(
             pressed.consumed,
             "matching shortcut should be accepted: {key}, expected {expected:?}, last delivery: {}",
-            TEST_LOG.0.lock().unwrap()
+            TEST_LOG.last_delivery()
         );
         done.recv_timeout(DEADLINE).unwrap_or_else(|e| {
             panic!(

@@ -175,6 +175,29 @@ async fn sends_real_vendor_requests_and_combines_only_answer_text() {
 }
 
 #[test]
+fn direct_provider_creation_rejects_auth_in_model_params() {
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Gemini] {
+        let mut profile = config(protocol, "http://127.0.0.1/v1");
+        for field in ["api_key", "key_env", "credential_name"] {
+            profile.params.insert(field.into(), Value::from("PRIVATE_VALUE"));
+            let error = Provider::new(&profile, None).err().expect("认证字段位置错误");
+            assert!(error.to_string().contains(field));
+            assert!(!error.to_string().contains("PRIVATE_VALUE"));
+            profile.params.remove(field);
+        }
+        profile.params.insert("custom".into(), Value::from(42));
+        let provider = Provider::new(&profile, Some("test-key")).unwrap();
+        let body = serde_json::to_value(provider.body("prompt").unwrap()).unwrap();
+        let params = match protocol {
+            Protocol::Gemini => &body["generationConfig"],
+            _ => &body,
+        };
+        assert_eq!(params["custom"], 42);
+        assert!(!body.to_string().contains("test-key"));
+    }
+}
+
+#[test]
 fn native_parameters_win_aliases_and_managed_fields_stay_protected() {
     for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
         let mut profile = config(protocol, "http://localhost:1234");

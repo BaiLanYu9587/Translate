@@ -263,6 +263,7 @@ fn restart_isolates_same_title_and_keeps_third_language_labels() -> Result<()> {
     let path = dir.path().join("config.toml");
     let mut defaults = crate::upstream::current_defaults()?;
     defaults.providers.clear();
+    defaults.storage.persist_context = true;
     let options = defaults.upstream.as_mut().unwrap();
     options.store_enabled = false;
     options.min_request_interval = 0.0;
@@ -457,7 +458,7 @@ fn recopy_aborts_http_releases_engine_and_leaves_history_empty() -> Result<()> {
                 &engine,
                 &std::sync::atomic::AtomicU16::new(1),
                 "你好",
-                persistent("test", "chat"),
+                Some(("test", "chat")),
                 Cancellation {
                     changed,
                     current: &|| live.load(Ordering::Acquire),
@@ -482,13 +483,49 @@ fn recopy_aborts_http_releases_engine_and_leaves_history_empty() -> Result<()> {
     assert!(!engine.requesting());
     Arc::get_mut(&mut engine.diagnostics).unwrap().providers.remove(0);
     assert_eq!(
-        engine.translate("再见", persistent("test", "chat"))?,
+        engine.translate("再见", Some(Conversation {
+            identity: "test",
+            title: "chat",
+            persistent: false,
+        }))?,
         "Goodbye!"
     );
     let body = requests.recv_timeout(Duration::from_secs(2))?.body;
     let prompt = body["messages"][0]["content"].as_str().unwrap();
     assert!(prompt.contains("再见") && !prompt.contains("你好"));
     server.join().unwrap();
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn fresh_desktop_sessions_allow_recent_clear_without_writing_chat_history() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("config.toml");
+    crate::config::init(&path)?;
+    let mut config = Config::load(&path)?;
+    let (url, requests, server) = serve(200, "", answer("Hello!"));
+    config.providers = vec![service(url, "local-history-test")];
+    let mode = std::sync::atomic::AtomicU16::new(config.mode);
+    let history_dir = config.upstream.as_ref().unwrap().file_root.join("chat_contexts");
+    let shared = Mutex::new(Engine::new(config, root.path())?);
+    let (_cancel, changed) = watch::channel(());
+    let result = Engine::translate_shared(
+        &shared,
+        &mode,
+        "你好",
+        Some(("Editor", "Alice")),
+        Cancellation { changed, current: &|| true },
+    )?;
+    assert_eq!(result, "Hello!");
+    requests.recv_timeout(Duration::from_secs(2))?;
+    server.join().unwrap();
+    let mut engine = shared.lock().unwrap();
+    let key = engine.active_desktop_context().expect("可清除最近的内存会话");
+    assert_eq!(engine.store.history(key, false)?[0].translation, "Hello!");
+    assert!(engine.clear_desktop_context(key));
+    assert!(engine.store.history(key, false)?.is_empty());
+    assert!(!history_dir.exists() || std::fs::read_dir(history_dir)?.next().is_none());
     Ok(())
 }
 

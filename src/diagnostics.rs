@@ -231,6 +231,7 @@ impl Snapshot {
             },
             false,
         );
+        let mut any_connected = false;
         for (index, host) in self.network_hosts.iter().enumerate() {
             if *cancelled.borrow() {
                 app_log!(debug, "网络诊断已取消：未继续解析目标");
@@ -291,6 +292,7 @@ impl Snapshot {
                     app_log!(debug, "名称解析失败：目标序号={}，类别=超时", index + 1);
                 }
             }
+            any_connected |= connected;
             app_log!(
                 debug,
                 "网络目标探测结束：目标序号={}，可达={}，耗时 {} ms",
@@ -304,15 +306,23 @@ impl Snapshot {
                     self.network_port,
                     if connected { "可达" } else { "未连接" }
                 ),
-                false,
+                !connected,
             );
         }
         for provider in &self.providers {
             emit(&format!("{} → {}", provider.name(), provider.host()), false);
         }
+        if self.network_hosts.is_empty() {
+            emit("未配置网络探测目标，已跳过 TCP 检查。", false);
+            return Ok(());
+        }
         emit(
             "本地网关或代理可以在公共网络探测失败时仍然可用；API 状态请用 check。",
             false,
+        );
+        ensure!(
+            any_connected || *cancelled.borrow(),
+            "所有网络探测目标均未建立 TCP 连接"
         );
         Ok(())
     }
@@ -616,6 +626,29 @@ mod tests {
         worker.join().unwrap()?;
         let reloaded = Provider::new(&diagnostic_service(url, "local"), None)?;
         assert_eq!(reloaded.status(), ProviderStatus::Unverified);
+        Ok(())
+    }
+
+    #[test]
+    fn network_fails_only_when_all_configured_targets_are_unreachable() -> Result<()> {
+        let mut snapshot = Snapshot::new(&Config::default(), vec![], vec![])?;
+        snapshot.network_hosts.clear();
+        snapshot.run_sync(Kind::Network)?;
+
+        // Reserve the port without listening so another test cannot take it.
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind("127.0.0.1:0".parse()?)?;
+        snapshot.network_port = socket.local_addr()?.port();
+        snapshot.network_hosts.push("127.0.0.1".into());
+        let error = snapshot.run_sync(Kind::Network).unwrap_err().to_string();
+        assert!(error.contains("TCP"));
+        assert!(!error.contains("127.0.0.1"));
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        snapshot.network_port = listener.local_addr()?.port();
+        snapshot.run_sync(Kind::Network)?;
+        snapshot.network_hosts.push("127.0.0.2".into());
+        snapshot.run_sync(Kind::Network)?;
         Ok(())
     }
 

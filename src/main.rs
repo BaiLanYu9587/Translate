@@ -187,10 +187,7 @@ fn start(args: Args) -> Result<()> {
         #[cfg(windows)]
         Command::Run => unreachable!(),
         Command::Check => engine.check(),
-        Command::Network => {
-            engine.network_diagnostics();
-            Ok(())
-        }
+        Command::Network => engine.network_diagnostics(),
         Command::Translate { text } => {
             let text = match text {
                 Some(text) => text,

@@ -666,12 +666,15 @@ fn gemini_root(base: Option<&str>, version: Option<&str>) -> Result<String> {
 }
 
 pub(crate) fn current_defaults() -> Result<Config> {
-    normalize(
+    let mut config = normalize(
         Path::new("config/config.toml"),
         &DEFAULTS.main,
         &DEFAULTS.modes,
         &DEFAULTS.models,
-    )
+    )?;
+    // Only YAML migration inherits the old opt-out history policy.
+    config.storage.persist_context = Storage::default().persist_context;
+    Ok(config)
 }
 
 pub(crate) fn migrate(source: &Path, destination: &Path) -> Result<()> {

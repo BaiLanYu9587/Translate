@@ -368,6 +368,41 @@ mod tests {
     }
 
     #[test]
+    fn provider_auth_belongs_above_the_params_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        for protocol in ["openai", "anthropic", "gemini"] {
+            let provider = format!(
+                "[[providers]]\nname = 'local'\nprotocol = '{protocol}'\nmodel = 'model'\n"
+            );
+            for field in ["api_key", "key_env", "credential_name"] {
+                fs::write(&path, format!("{provider}[providers.params]\n{field} = 'PRIVATE_VALUE'\n"))?;
+                let error = Config::load(&path).err().expect("认证字段位置错误");
+                let message = format!("{error:#}");
+                assert!(message.contains(field));
+                assert!(message.contains("[[providers]]"));
+                assert!(message.contains("[providers.params]"));
+                assert!(!message.contains("PRIVATE_VALUE"));
+            }
+
+            fs::write(
+                &path,
+                format!(
+                    "{provider}api_key = 'inline'\nkey_env = 'TEST_KEY'\ncredential_name = 'shared'\n\
+                     [providers.params]\ncustom = {{ level = 2 }}\n"
+                ),
+            )?;
+            let config = Config::load(&path)?;
+            let entry = &config.providers[0];
+            assert_eq!(entry.api_key.as_deref(), Some("inline"));
+            assert_eq!(entry.key_env.as_deref(), Some("TEST_KEY"));
+            assert_eq!(entry.credential_name.as_deref(), Some("shared"));
+            assert_eq!(entry.params["custom"]["level"], 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn generated_config_has_no_legacy_grants_and_requires_full_exe_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
