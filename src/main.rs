@@ -10,9 +10,12 @@ mod desktop;
 mod diagnostics;
 mod engine;
 mod language;
+mod process_lock;
 mod prompt;
 mod quality;
 mod store;
+#[cfg(test)]
+mod test_support;
 mod upstream;
 
 use anyhow::{Context, Result, ensure};

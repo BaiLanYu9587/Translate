@@ -280,7 +280,7 @@ impl State {
     fn write_event(&mut self, event: Event) {
         // A producer can pass the initial filter before a level change and
         // only enqueue afterwards. Respect the writer's ordered level barrier.
-        if event.level > self.log.settings.level {
+        if event.level > self.log.level() {
             return;
         }
         let thread_name = event
@@ -307,7 +307,7 @@ impl State {
         if self.console {
             let mut err = io::stderr().lock();
             let terminal = err.is_terminal();
-            let detailed = self.log.settings.level > LevelFilter::Info;
+            let detailed = self.log.level() > LevelFilter::Info;
             if !terminal || detailed || !event.menu {
                 #[cfg(windows)]
                 if terminal {
@@ -393,7 +393,7 @@ impl State {
                 }
                 #[cfg(windows)]
                 Command::Level(level, done) => {
-                    self.log.settings.level = level;
+                    self.log.set_level(level);
                     let _ = done.send(());
                 }
                 Command::Flush(done) => {

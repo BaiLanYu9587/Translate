@@ -1,6 +1,7 @@
 use super::*;
 use super::keys::{digest, session_key};
-use crate::api::{Protocol, ProviderConfig, tests::serve};
+use crate::api::{Protocol, ProviderConfig};
+use crate::test_support::{assert_closed, provider_config, request, serve};
 use serde_json::json;
 
 fn persistent<'a>(identity: &'a str, title: &'a str) -> Option<Conversation<'a>> {
@@ -12,16 +13,7 @@ fn persistent<'a>(identity: &'a str, title: &'a str) -> Option<Conversation<'a>>
 }
 
 fn service(url: String, name: &str) -> ProviderConfig {
-    ProviderConfig {
-        name: name.into(),
-        protocol: Protocol::OpenAi,
-        model: "test".into(),
-        base_url: Some(url),
-        api_key: None,
-        key_env: None,
-        params: serde_json::Map::new(),
-        credential_name: None,
-    }
+    provider_config(Protocol::OpenAi, url, name, "test")
 }
 
 fn answer(text: &str) -> String {
@@ -97,7 +89,7 @@ fn retries_rate_limited_translation_and_records_the_success() -> Result<()> {
     let url = format!("http://{}", listener.local_addr()?);
     let server = thread::spawn(move || -> Result<()> {
         for (status, body) in [(429, String::new()), (200, answer("Hello!"))] {
-            let mut stream = crate::diagnostics::tests::request(&listener)?;
+            let mut stream = request(&listener)?;
             write!(
                 stream,
                 "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -440,7 +432,6 @@ fn renders_configured_variables_for_each_translation_mode() -> Result<()> {
 #[cfg(windows)]
 #[test]
 fn recopy_aborts_http_releases_engine_and_leaves_history_empty() -> Result<()> {
-    use crate::diagnostics::tests::{assert_closed, request};
     use std::{
         net::TcpListener,
         sync::atomic::{AtomicBool, Ordering},

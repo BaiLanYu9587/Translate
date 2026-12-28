@@ -2,7 +2,7 @@ mod error;
 mod request;
 mod response;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 pub(crate) use error::RequestError;
 use std::net::IpAddr;

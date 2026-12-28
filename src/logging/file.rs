@@ -1,9 +1,8 @@
 use super::{Settings, sanitize};
+use crate::process_lock::ProcessLock;
 use anyhow::{Context, Result};
 use log::Level;
 use regex::Regex;
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -12,95 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
-struct CrossProcessLock {
-    file: File,
-}
-
-#[cfg(windows)]
-struct CrossProcessLock(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-unsafe impl Send for CrossProcessLock {}
-
-impl CrossProcessLock {
-    fn new(_path: &Path) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            let lock_path = _path.with_added_extension("lock");
-            return Ok(Self {
-                file: OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .open(lock_path)?,
-            });
-        }
-        #[cfg(windows)]
-        {
-            use std::ptr::null;
-            use windows_sys::Win32::System::Threading::CreateMutexW;
-            let name: Vec<u16> = "Local\\SpaceTranslate-LogFiles"
-                .encode_utf16()
-                .chain([0])
-                .collect();
-            let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(Self(handle));
-        }
-    }
-
-    fn lock(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        }
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::{
-                Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
-                System::Threading::{INFINITE, WaitForSingleObject},
-            };
-            let result = unsafe { WaitForSingleObject(self.0, INFINITE) };
-            if result == WAIT_OBJECT_0 || result == WAIT_ABANDONED {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }
-    }
-
-    fn unlock(&self) {
-        #[cfg(unix)]
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Threading::ReleaseMutex;
-            unsafe {
-                ReleaseMutex(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for CrossProcessLock {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
 pub(super) struct FileState {
+    lock: ProcessLock,
+    data: LogFile,
+}
+
+struct LogFile {
     path: PathBuf,
     file: Option<File>,
     bytes: u64,
@@ -109,9 +25,8 @@ pub(super) struct FileState {
     detail_count: usize,
     #[cfg(test)]
     cleanup_scans: usize,
-    pub(super) settings: Settings,
+    settings: Settings,
     last_cleanup: Instant,
-    lock: CrossProcessLock,
 }
 
 impl FileState {
@@ -119,8 +34,8 @@ impl FileState {
         if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let lock = CrossProcessLock::new(path)?;
-        let mut state = Self {
+        let lock = ProcessLock::log(path)?;
+        let mut data = LogFile {
             path: path.to_owned(),
             file: None,
             bytes: 0,
@@ -131,22 +46,36 @@ impl FileState {
             cleanup_scans: 0,
             settings: settings.clone(),
             last_cleanup: Instant::now(),
-            lock,
         };
-        state.with_lock(|state| state.open())?;
-        Ok(state)
+        {
+            let _guard = lock.acquire()?;
+            data.open()?;
+        }
+        Ok(Self { lock, data })
     }
 
-    fn with_lock<T>(
-        &mut self,
-        operation: impl FnOnce(&mut Self) -> io::Result<T>,
-    ) -> io::Result<T> {
-        self.lock.lock()?;
-        let result = operation(self);
-        self.lock.unlock();
-        result
+    pub(super) fn level(&self) -> log::LevelFilter {
+        self.data.settings.level
     }
 
+    #[cfg(windows)]
+    pub(super) fn set_level(&mut self, level: log::LevelFilter) {
+        self.data.settings.level = level;
+    }
+
+    pub(super) fn append(&mut self, line: &str, level: Level) -> io::Result<()> {
+        let _guard = self.lock.acquire()?;
+        self.data.append_locked(line, level)
+    }
+
+    pub(super) fn flush(&mut self) {
+        if let Some(file) = &mut self.data.file {
+            let _ = file.flush();
+        }
+    }
+}
+
+impl LogFile {
     fn open(&mut self) -> io::Result<()> {
         if self.file.is_none() {
             let file = OpenOptions::new()
@@ -203,10 +132,6 @@ impl FileState {
         self.open()
     }
 
-    pub(super) fn append(&mut self, line: &str, level: Level) -> io::Result<()> {
-        self.with_lock(|state| state.append_locked(line, level))
-    }
-
     fn append_locked(&mut self, line: &str, level: Level) -> io::Result<()> {
         self.open()?;
         let disk_bytes = fs::metadata(&self.path)?.len();
@@ -248,12 +173,6 @@ impl FileState {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn flush(&mut self) {
-        if let Some(file) = &mut self.file {
-            let _ = file.flush();
-        }
     }
 
     fn cleanup_locked(&mut self) -> io::Result<()> {
@@ -415,7 +334,7 @@ mod tests {
         let recent = "2026-01-01 12:00:00.123 - WARNING - [main] - space_translate::engine::Engine::prepare:287 - retry\n";
         fs::write(&path, format!("{old}{recent}"))?;
         let state = FileState::new(&path, &Settings::default())?;
-        assert_eq!((state.info_count, state.other_count), (1, 1));
+        assert_eq!((state.data.info_count, state.data.other_count), (1, 1));
         assert_eq!(tail(&path, 2)?, format!("{old}{recent}"));
         Ok(())
     }
@@ -435,8 +354,8 @@ mod tests {
         let mut state = FileState::new(&path, &settings).unwrap();
         for message in ["first", "second", "third", "fourth"] {
             state.append(&entry("INFO", message), Level::Info).unwrap();
-            assert_eq!((state.info_count, state.other_count), (1, 0));
-            assert_eq!(state.cleanup_scans, 0);
+            assert_eq!((state.data.info_count, state.data.other_count), (1, 0));
+            assert_eq!(state.data.cleanup_scans, 0);
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), entry("INFO", "fourth"));
         assert_eq!(
@@ -484,11 +403,14 @@ mod tests {
             ]
             .concat()
         );
-        state.settings.info_max = 0;
-        state.settings.other_max = 0;
-        state.with_lock(|state| state.cleanup_locked()).unwrap();
+        state.data.settings.info_max = 0;
+        state.data.settings.other_max = 0;
+        {
+            let _guard = state.lock.acquire().unwrap();
+            state.data.cleanup_locked().unwrap();
+        }
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
-        assert_eq!((state.info_count, state.other_count), (0, 0));
+        assert_eq!((state.data.info_count, state.data.other_count), (0, 0));
         state
             .append(&entry("INFO", "discard info"), Level::Info)
             .unwrap();
@@ -496,7 +418,7 @@ mod tests {
             .append(&entry("ERROR", "discard error"), Level::Error)
             .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
-        assert_eq!((state.info_count, state.other_count), (0, 0));
+        assert_eq!((state.data.info_count, state.data.other_count), (0, 0));
     }
 
     #[test]
@@ -519,15 +441,15 @@ mod tests {
             ..Settings::default()
         };
         let mut state = FileState::new(&path, &settings).unwrap();
-        assert_eq!(state.cleanup_scans, 1);
-        assert_eq!((state.info_count, state.other_count), (1, 1));
+        assert_eq!(state.data.cleanup_scans, 1);
+        assert_eq!((state.data.info_count, state.data.other_count), (1, 1));
         for level in [Level::Info, Level::Error, Level::Info, Level::Warn] {
             state
                 .append(&entry(level.as_str(), "new entry"), level)
                 .unwrap();
         }
-        assert_eq!(state.cleanup_scans, 1);
-        assert_eq!((state.info_count, state.other_count), (3, 3));
+        assert_eq!(state.data.cleanup_scans, 1);
+        assert_eq!((state.data.info_count, state.data.other_count), (3, 3));
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("legacy-secret"));
         assert!(text.contains("api_key=***"));
@@ -550,25 +472,25 @@ mod tests {
         state
             .append(&entry("INFO", "new info"), Level::Info)
             .unwrap();
-        assert_eq!(state.cleanup_scans, 0);
-        assert_eq!(state.info_count, 2);
-        state.last_cleanup -= Duration::from_secs(3600);
+        assert_eq!(state.data.cleanup_scans, 0);
+        assert_eq!(state.data.info_count, 2);
+        state.data.last_cleanup -= Duration::from_secs(3600);
         state
             .append(&entry("ERROR", "error"), Level::Error)
             .unwrap();
-        assert_eq!(state.cleanup_scans, 1);
-        assert_eq!((state.info_count, state.other_count), (1, 1));
+        assert_eq!(state.data.cleanup_scans, 1);
+        assert_eq!((state.data.info_count, state.data.other_count), (1, 1));
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             [entry("INFO", "new info"), entry("ERROR", "error")].concat()
         );
-        state.settings.other_max = 0;
-        state.last_cleanup -= Duration::from_secs(3600);
+        state.data.settings.other_max = 0;
+        state.data.last_cleanup -= Duration::from_secs(3600);
         state
             .append(&entry("INFO", "latest info"), Level::Info)
             .unwrap();
-        assert_eq!(state.cleanup_scans, 2);
-        assert_eq!((state.info_count, state.other_count), (1, 0));
+        assert_eq!(state.data.cleanup_scans, 2);
+        assert_eq!((state.data.info_count, state.data.other_count), (1, 0));
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             entry("INFO", "latest info")
@@ -589,12 +511,12 @@ mod tests {
             ..Settings::default()
         };
         let mut state = FileState::new(&path, &settings).unwrap();
-        assert_eq!((state.info_count, state.other_count), (0, 1));
+        assert_eq!((state.data.info_count, state.data.other_count), (0, 1));
         state
             .append(&entry("INFO", "new info"), Level::Info)
             .unwrap();
-        assert_eq!((state.info_count, state.other_count), (1, 0));
-        assert_eq!(state.cleanup_scans, 1);
+        assert_eq!((state.data.info_count, state.data.other_count), (1, 0));
+        assert_eq!(state.data.cleanup_scans, 1);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             entry("INFO", "new info")
@@ -616,7 +538,7 @@ mod tests {
         state
             .append(&entry("INFO", "old info"), Level::Info)
             .unwrap();
-        state.file.take();
+        state.data.file.take();
         fs::rename(&path, backup_path(&path, 1)).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(
@@ -624,14 +546,14 @@ mod tests {
                 .append(&entry("INFO", "not written"), Level::Info)
                 .is_err()
         );
-        assert!(state.file.is_none());
+        assert!(state.data.file.is_none());
         fs::remove_dir(&path).unwrap();
         fs::write(&path, entry("ERROR", "existing error")).unwrap();
         state
             .append(&entry("INFO", "new info"), Level::Info)
             .unwrap();
-        assert_eq!((state.info_count, state.other_count), (1, 1));
-        assert_eq!(state.cleanup_scans, 1);
+        assert_eq!((state.data.info_count, state.data.other_count), (1, 1));
+        assert_eq!(state.data.cleanup_scans, 1);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             [entry("ERROR", "existing error"), entry("INFO", "new info")].concat()

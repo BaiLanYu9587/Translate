@@ -1078,12 +1078,12 @@ mod tests {
 
     #[test]
     fn diagnostics_start_while_translation_holds_engine_lock() -> Result<()> {
-        use crate::diagnostics::tests::{assert_closed, request, service};
+        use crate::test_support::{assert_closed, diagnostic_service, request};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         config::init(&path)?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let mut provider = service(
+        let mut provider = diagnostic_service(
             format!("http://{}", listener.local_addr()?),
             "concurrent-diagnostic",
         );

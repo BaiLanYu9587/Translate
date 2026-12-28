@@ -464,89 +464,26 @@ impl Drop for Worker {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::api::{Protocol, ProviderConfig, tests::serve};
+    use crate::test_support::{assert_closed, diagnostic_service, request, serve};
     use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::{TcpListener, TcpStream},
+        io::Write,
+        net::TcpListener,
         sync::mpsc::{self, RecvTimeoutError},
         thread,
     };
 
-    pub(crate) fn service(url: String, name: &str) -> ProviderConfig {
-        ProviderConfig {
-            name: name.into(),
-            protocol: Protocol::OpenAi,
-            model: "diagnostic-test".into(),
-            base_url: Some(url),
-            api_key: None,
-            key_env: None,
-            params: Default::default(),
-            credential_name: None,
-        }
-    }
-
     fn snapshot(url: String, names: &[&str]) -> Result<Arc<Snapshot>> {
         let providers = names
             .iter()
-            .map(|name| Provider::new(&service(url.clone(), name), None))
+            .map(|name| Provider::new(&diagnostic_service(url.clone(), name), None))
             .collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(Snapshot::new(
             &Config::default(),
             providers,
             Vec::new(),
         )?))
-    }
-
-    pub(crate) fn request(listener: &TcpListener) -> Result<TcpStream> {
-        listener.set_nonblocking(true)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    ensure!(Instant::now() < deadline, "未收到诊断请求");
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(err) => return Err(err.into()),
-            }
-        };
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut input = BufReader::new(stream);
-        let mut line = String::new();
-        let mut length = 0;
-        loop {
-            line.clear();
-            ensure!(input.read_line(&mut line)? != 0, "HTTP 请求未完成");
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("content-length") {
-                    length = value.trim().parse::<usize>()?;
-                }
-            }
-        }
-        input.read_exact(&mut vec![0; length])?;
-        Ok(input.into_inner())
-    }
-
-    pub(crate) fn assert_closed(stream: &mut TcpStream) -> Result<()> {
-        let mut byte = [0];
-        match stream.read(&mut byte) {
-            Ok(0) => Ok(()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                Ok(())
-            }
-            result => bail!("诊断取消后连接未关闭：{result:?}"),
-        }
     }
 
     #[test]
@@ -649,7 +586,7 @@ pub(crate) mod tests {
     fn checks_update_shared_status_and_can_recover_without_reloading() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
-        let provider = Provider::new(&service(url.clone(), "local"), None)?;
+        let provider = Provider::new(&diagnostic_service(url.clone(), "local"), None)?;
         let snapshot = Snapshot::new(&Config::default(), vec![provider.clone()], vec![])?;
         let worker = thread::spawn(move || -> Result<()> {
             for status in [401, 503, 200] {
@@ -677,7 +614,7 @@ pub(crate) mod tests {
         check()?;
         assert_eq!(provider.status(), ProviderStatus::Verified);
         worker.join().unwrap()?;
-        let reloaded = Provider::new(&service(url, "local"), None)?;
+        let reloaded = Provider::new(&diagnostic_service(url, "local"), None)?;
         assert_eq!(reloaded.status(), ProviderStatus::Unverified);
         Ok(())
     }

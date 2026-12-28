@@ -1,106 +1,12 @@
 use super::*;
+use crate::test_support::{provider_config, request, serve};
 use serde_json::json;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
-use std::time::Instant;
-
-pub(crate) struct CapturedRequest {
-    pub(crate) line: String,
-    pub(crate) headers: String,
-    pub(crate) body: Value,
-}
-
-fn accept(listener: &TcpListener) -> TcpStream {
-    listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "未收到 HTTP 请求");
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("{error}"),
-        }
-    };
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream
-}
-
-fn read_request(stream: &mut TcpStream) -> CapturedRequest {
-    let mut request = Vec::new();
-    let header_end = loop {
-        let mut buffer = [0; 1024];
-        let count = stream.read(&mut buffer).unwrap();
-        assert!(count > 0);
-        request.extend_from_slice(&buffer[..count]);
-        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-            break end + 4;
-        }
-        assert!(request.len() < 64 * 1024);
-    };
-    let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
-    let length: usize = headers
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse().unwrap())
-        })
-        .unwrap();
-    while request.len() < header_end + length {
-        let mut buffer = [0; 1024];
-        let count = stream.read(&mut buffer).unwrap();
-        assert!(count > 0);
-        request.extend_from_slice(&buffer[..count]);
-    }
-    CapturedRequest {
-        line: headers.lines().next().unwrap().to_owned(),
-        headers: headers.to_ascii_lowercase(),
-        body: serde_json::from_slice(&request[header_end..header_end + length]).unwrap(),
-    }
-}
-
-pub(crate) fn serve(
-    status: u16,
-    extra_headers: &str,
-    body: String,
-) -> (String, mpsc::Receiver<CapturedRequest>, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let (sender, receiver) = mpsc::channel();
-    let extra_headers = extra_headers.to_owned();
-    let worker = thread::spawn(move || {
-        let mut stream = accept(&listener);
-        sender.send(read_request(&mut stream)).unwrap();
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{extra_headers}\r\n{body}",
-            body.len()
-        );
-    });
-    (url, receiver, worker)
-}
+use std::io::Write;
+use std::net::TcpListener;
+use std::thread;
 
 fn config(protocol: Protocol, url: &str) -> ProviderConfig {
-    ProviderConfig {
-        name: "test-service".into(),
-        protocol,
-        model: "test-model".into(),
-        base_url: Some(url.into()),
-        api_key: None,
-        key_env: None,
-        params: Map::new(),
-        credential_name: None,
-    }
+    provider_config(protocol, url.into(), "test-service", "test-model")
 }
 
 fn test_client() -> Client {
@@ -474,8 +380,7 @@ async fn interrupted_response_is_a_safe_service_error() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        let mut stream = accept(&listener);
-        read_request(&mut stream);
+        let mut stream = request(&listener).unwrap();
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nonly")
             .unwrap();
@@ -649,8 +554,7 @@ async fn bounds_chunked_responses_without_rejecting_exact_limit() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let mut stream = accept(&listener);
-            read_request(&mut stream);
+            let mut stream = request(&listener).unwrap();
             let mut body =
                 r#"{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}"#
                     .to_owned();
