@@ -511,6 +511,16 @@ mod tests {
         }
     }
 
+    fn large_style() -> ProgressStyle {
+        ProgressStyle {
+            width: 32,
+            height: 32,
+            radius: 10,
+            stroke: 4,
+            ..style()
+        }
+    }
+
     #[test]
     fn dpi_scales_dimensions_and_offset_without_scaling_the_cursor_origin() {
         let work = RECT {
@@ -572,7 +582,7 @@ mod tests {
             right: 0,
             bottom: 1080,
         };
-        let ring = Geometry::new(ProgressStyle::default(), 96);
+        let ring = Geometry::new(large_style(), 96);
         for x in [-1920, -960, -1] {
             let origin = ring.origin(POINT { x, y: 40 }, work);
             assert_eq!(origin.y, work.top);
@@ -647,11 +657,8 @@ mod tests {
         };
         assert_ne!(unsafe { GetMonitorInfoW(monitor, &mut info) }, 0);
         let foreground = unsafe { GetForegroundWindow() };
-        let preset = crate::upstream::current_defaults().unwrap().progress;
-        let large = ProgressStyle {
-            accent: style().accent,
-            ..Default::default()
-        };
+        let preset = ProgressStyle::default();
+        let large = large_style();
         for (style, dpi, side) in [
             (style(), 96, 25),
             (style(), 192, 50),

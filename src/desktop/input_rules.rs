@@ -1,3 +1,4 @@
+use crate::config::persistence;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -214,27 +215,12 @@ pub(crate) fn save_auto_detect(path: &Path, enabled: bool) -> Result<()> {
         .with_context(|| format!("无法读取输入框规则：{}", path.display()))?;
     let rules = Rules::new(&[]);
     let (current, span) = rules.parse(path, &text)?;
-    if let Some(span) = span {
-        if current.auto_detect == enabled {
-            return Ok(());
-        }
-        text.replace_range(span, if enabled { "true" } else { "false" });
-    } else {
-        let line_end = if text.find('\n').is_some_and(|i| text[..i].ends_with('\r')) {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        text.insert_str(0, &format!("auto_detect = {enabled}{line_end}"));
+    if span.is_some() && current.auto_detect == enabled {
+        return Ok(());
     }
+    persistence::set_field(&mut text, span, "auto_detect", if enabled { "true" } else { "false" });
     rules.parse(path, &text)?;
-    let mut scratch = tempfile::NamedTempFile::new_in(crate::config::base_dir(path))
-        .context("无法创建输入框配置的临时文件")?;
-    scratch
-        .write_all(text.as_bytes())
-        .context("写入输入框配置失败")?;
-    scratch.persist(path).context("保存输入框配置失败")?;
-    Ok(())
+    persistence::replace(path, &text).context("保存输入框配置失败")
 }
 
 pub(crate) fn ensure_file(path: &Path) -> Result<()> {
@@ -246,25 +232,15 @@ pub(crate) fn ensure_initial_input_file(path: &Path, fresh: bool) -> Result<()> 
         app_log!(trace, "输入框规则文件已存在，保留原配置");
         return Ok(());
     }
-    let mut scratch = tempfile::NamedTempFile::new_in(crate::config::base_dir(path))
-        .context("无法创建输入框配置的临时文件")?;
     let template = include_str!("../../input_boxes.example.toml");
     let (_, span) = Rules::new(&[]).parse(path, template)?;
     let span = span.context("输入框配置模板缺少 auto_detect")?;
-    write!(
-        scratch,
-        "{}{}{}",
-        &template[..span.start],
-        fresh,
-        &template[span.end..]
-    )
-    .context("写入输入框配置模板失败")?;
-    match scratch.persist_noclobber(path) {
-        Ok(_) => app_log!(debug, "输入框规则模板已创建"),
-        Err(e) if e.error.kind() == ErrorKind::AlreadyExists && path.is_file() => {
-            app_log!(trace, "输入框规则文件已存在，保留原配置");
-        }
-        Err(e) => return Err(e.error).context("无法创建输入框配置"),
+    if persistence::create_new(path, |file| {
+        write!(file, "{}{}{}", &template[..span.start], fresh, &template[span.end..])
+    })
+    .context("无法创建输入框配置")?
+    {
+        app_log!(debug, "输入框规则模板已创建");
     }
     Ok(())
 }

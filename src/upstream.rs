@@ -294,30 +294,7 @@ fn normalize(path: &Path, main: &Value, modes: &Value, models: &Value) -> Result
         config.hotkey.auto_replace_apps = field(keyboard, "auto_replace_apps")?;
     }
     config.hotkey.show_progress = field(main, "show_gui_progress")?;
-    let progress = &main["gui_progress"];
-    let width = field::<i32>(progress, "window_width")?;
-    let height = field::<i32>(progress, "window_height")?;
-    let radius = field::<u8>(progress, "circle_radius")?;
-    let stroke = field::<u8>(progress, "circle_width")?;
-    let interval_ms = field::<u64>(progress, "animation_interval")?;
-    ensure!(
-        (8..=128).contains(&width)
-            && (8..=128).contains(&height)
-            && radius > 0
-            && stroke > 0
-            && i32::from(radius) * 2 + i32::from(stroke) <= width.min(height)
-            && (16..=5000).contains(&interval_ms),
-        "gui_progress 尺寸或动画间隔超出范围"
-    );
-    config.progress = crate::config::ProgressStyle {
-        width,
-        height,
-        radius,
-        stroke,
-        interval_ms,
-        accent: Some(color(&main["gui_theme"], "accent")?),
-        border: color(&main["gui_theme"], "border")?,
-    };
+    config.progress = parse_progress(main)?;
     config.storage.memory_entries = field(main, "cache_max_entries")?;
     config.storage.disk_entries = if main["disk_cache_max_entries"].is_null() {
         field(main, "cache_max_entries")?
@@ -470,6 +447,28 @@ fn normalize(path: &Path, main: &Value, modes: &Value, models: &Value) -> Result
         config.warnings.len()
     );
     Ok(config)
+}
+
+pub(crate) fn default_progress() -> config::ProgressStyle {
+    static STYLE: std::sync::LazyLock<config::ProgressStyle> = std::sync::LazyLock::new(|| {
+        parse_progress(&DEFAULTS.main).expect("内置进度环配置无效")
+    });
+    *STYLE
+}
+
+fn parse_progress(main: &Value) -> Result<config::ProgressStyle> {
+    let progress = &main["gui_progress"];
+    let style = config::ProgressStyle {
+        width: field(progress, "window_width")?,
+        height: field(progress, "window_height")?,
+        radius: field(progress, "circle_radius")?,
+        stroke: field(progress, "circle_width")?,
+        interval_ms: field(progress, "animation_interval")?,
+        accent: Some(color(&main["gui_theme"], "accent")?),
+        border: color(&main["gui_theme"], "border")?,
+    };
+    style.validate()?;
+    Ok(style)
 }
 
 fn color(value: &Value, key: &str) -> Result<u32> {
@@ -706,6 +705,17 @@ fn toml_value_supported(value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_progress_uses_preset_but_old_partial_profiles_keep_their_canvas() -> Result<()> {
+        assert!(current_defaults()?.progress == config::ProgressStyle::default());
+        let partial: Config = toml::from_str("[progress]\nradius = 13\n")?;
+        partial.validate()?;
+        assert_eq!((partial.progress.width, partial.progress.radius), (32, 13));
+        let omitted: Config = toml::from_str("mode = 9\n")?;
+        assert_eq!((omitted.progress.radius, omitted.progress.interval_ms), (10, 16));
+        Ok(())
+    }
 
     #[test]
     fn defaults_preserve_order_params_paths_and_context() {
