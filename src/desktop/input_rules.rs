@@ -209,18 +209,49 @@ impl Rules {
     }
 }
 
-pub(crate) fn save_auto_detect(path: &Path, enabled: bool) -> Result<()> {
-    ensure_initial_input_file(path, enabled)?;
-    let mut text = fs::read_to_string(path)
-        .with_context(|| format!("无法读取输入框规则：{}", path.display()))?;
-    let rules = Rules::new(&[]);
-    let (current, span) = rules.parse(path, &text)?;
-    if span.is_some() && current.auto_detect == enabled {
-        return Ok(());
+impl super::Settings {
+    pub(crate) fn load_inputs(self, path: &Path) -> Result<Self> {
+        let next = self.auto_replace_apps.load(path)?;
+        Ok(self.with_rules(next))
     }
-    persistence::set_field(&mut text, span, "auto_detect", if enabled { "true" } else { "false" });
-    rules.parse(path, &text)?;
-    persistence::replace(path, &text).context("保存输入框配置失败")
+
+    pub(crate) fn save_auto_detect(self, path: &Path, enabled: bool) -> Result<Self> {
+        let next = self.auto_replace_apps.save(path, enabled)?;
+        Ok(self.with_rules(next))
+    }
+
+    fn with_rules(mut self, next: Rules) -> Self {
+        // Both reload and save revoke outstanding grants and their undo timeline.
+        self.auto_replace_apps = Arc::new(next);
+        self.history = Arc::default();
+        self
+    }
+}
+
+impl Rules {
+    fn save(&self, path: &Path, enabled: bool) -> Result<Self> {
+        ensure_initial_input_file(path, enabled)?;
+        let mut text = fs::read_to_string(path)
+            .with_context(|| format!("无法读取输入框规则：{}", path.display()))?;
+        let (current, span) = self.parse(path, &text)?;
+        if span.is_some() && current.auto_detect == enabled {
+            return Ok(current);
+        }
+        persistence::set_field(
+            &mut text,
+            span,
+            "auto_detect",
+            if enabled { "true" } else { "false" },
+        );
+        let (next, _) = self.parse(path, &text)?;
+        persistence::replace(path, &text).context("保存输入框配置失败")?;
+        Ok(next)
+    }
+}
+
+// Startup recovery has no live Settings until the main configuration is valid.
+pub(crate) fn save_auto_detect(path: &Path, enabled: bool) -> Result<()> {
+    Rules::new(&[]).save(path, enabled).map(drop)
 }
 
 pub(crate) fn ensure_file(path: &Path) -> Result<()> {
@@ -307,9 +338,9 @@ mod tests {
         ] {
             fs::write(&path, source)?;
             for (enabled, expected) in [(true, enabled_text), (false, disabled_text)] {
-                save_auto_detect(&path, enabled)?;
+                let rules = baseline.save(&path, enabled)?;
                 assert_eq!(fs::read_to_string(&path)?, expected);
-                let rules = baseline.load(&path)?;
+                assert_eq!(baseline.load(&path)?.auto_detect, enabled);
                 assert_eq!(rules.auto_detect, enabled);
                 assert_eq!(rules.undo.max_history, 3);
                 assert!(!rules.undo.redo_enabled);
