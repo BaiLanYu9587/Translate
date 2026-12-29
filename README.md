@@ -7,7 +7,7 @@
 - 使用语言检测、会话上下文、内存与 SQLite 缓存，并对译文进行质量检查。
 - 支持安全回填，以及在原输入框撤销和重做本次翻译。
 
-[快速开始](#快速开始) · [主语言与翻译方向](#主语言与翻译方向) · [输入框回填](#输入框回填) · [项目架构](#项目架构) · [开发与构建](#开发与构建)
+[快速开始](#快速开始) · [主语言与翻译方向](#主语言与翻译方向) · [输入框回填](#输入框回填) · [项目架构](#项目架构) · [逐文件索引](#逐文件索引) · [开发与构建](#开发与构建)
 
 ## 快速开始
 
@@ -149,6 +149,49 @@ redo_enabled = true
 
 项目编译为一个 Windows x64 可执行文件。[`main.rs`](src/main.rs) 解析命令并加载配置。默认的 `run` 启动控制台和桌面监听；`translate` 复用同一个翻译引擎，从参数或标准输入读取原文，向标准输出写入译文，不操作剪贴板。要区分模型问题和回填问题，可以先在 EXE 所在目录运行 `.\space-translate.exe translate "你好"`（未命中缓存时可能计费）。
 
+### 模块架构图
+
+实线表示主要调用或读写关系，虚线表示启动时注入的翻译回调。图中是同一进程内的 Rust 模块，不是独立部署的服务。日志贯穿各模块，为便于阅读只画出它的存储依赖。
+
+```mermaid
+flowchart TD
+    Main["main · 命令行入口"]
+    Config["config / upstream · 配置与迁移"]
+    Console["console · 交互会话"]
+    Desktop["desktop · Windows 桌面"]
+    Engine["engine · 翻译引擎"]
+    Diag["diagnostics · 模型与网络检查"]
+    Prompt["prompt / language · 方向与提示词"]
+    Quality["quality · 语言检测与译文评估"]
+    Api["api · 请求与响应"]
+    Store["store · 缓存与历史"]
+    Log["logging · 日志与脱敏"]
+    Lock["process_lock · 跨进程互斥"]
+    Main --> Config
+    Main -->|run| Console
+    Main -->|translate| Engine
+    Console -->|启动监听| Desktop
+    Console -->|切换与重载| Engine
+    Console -->|check / network| Diag
+    Desktop --> Win["Win32 / UIA · 剪贴板与输入框"]
+    Desktop -.->|翻译回调| Engine
+    Engine --> Cred["credentials · Windows 凭据"]
+    Engine --> Prompt
+    Prompt --> Quality
+    Engine --> Quality
+    Engine --> Api
+    Diag -->|check| Api
+    Api --> Remote["模型服务或本机网关"]
+    Engine --> Store
+    Store --> DB["SQLite / 历史文件"]
+    Store -->|历史文件| Lock
+    Log -->|日志文件| Lock
+```
+
+- **命令行与桌面共用引擎。** `console::run` 把 `Engine::translate_shared` 包成回调交给 `desktop::run`。桌面层传入原文、可选的会话范围和取消信号；引擎不接收窗口句柄，也不直接改写输入框。
+- **重试与换模型是两层决策。** `api/error.rs` 判断一次失败能否重试；`engine/network.rs` 决定等待、重试或切换模型。`check` 检查模型接口，`network` 探测 TCP 连通性，后者不验证密钥。
+- **发现问题时先找边界。** 判断源语言看 `quality/detection.rs`，决定译往哪里看 `prompt.rs`。已拿到译文但没有回填，先看 `desktop/job.rs` 的交付结果，再查规则、焦点与选区，不要先改请求协议。
+
 ### 一次桌面翻译
 
 ```mermaid
@@ -174,23 +217,148 @@ flowchart TD
 
 **翻译、会话历史和回填分别判断。** 无法确定会话时，本次不携带历史；无法确认输入框时，仍可翻译并复制。重新复制会取消旧请求，而切换焦点主要影响回填，不会把译文写到新窗口。
 
-### 源码导航
-
-| 要查的问题 | 入口与职责 |
-|---|---|
-| 启动失败、配置保存、旧版迁移 | [`config/`](src/config/) 校验并原子保存 TOML；[`upstream.rs`](src/upstream.rs) 读取[内置默认配置](src/upstream_defaults.toml)并迁移旧 YAML；[`credentials.rs`](src/credentials.rs) 管理 Windows 凭据。 |
-| 控制台命令和模式切换 | [`console/`](src/console/) 分别处理启动恢复、命令解析、会话状态、菜单和终端布局。 |
-| 热键触发、进度环、回填与撤销 | [`desktop.rs`](src/desktop.rs) 管理启动与退出；[`hooks.rs`](src/desktop/hooks.rs) 识别输入，[`message_loop.rs`](src/desktop/message_loop.rs) 调度事件，[`job.rs`](src/desktop/job.rs) 协调翻译和交付。选区定位、控件复查与撤销分别在 [`selection.rs`](src/desktop/selection.rs)、[`edit_target.rs`](src/desktop/edit_target.rs)、[`undo.rs`](src/desktop/undo.rs)。 |
-| 方向识别、提示词与译文质量 | [`language.rs`](src/language.rs) 统一语言名称和代码；[`prompt.rs`](src/prompt.rs) 决定目标语言并渲染[默认模板](src/default_prompt.xml)或用户模板；[`quality/`](src/quality/) 负责语言检测、规则解析、相似度和评分。 |
-| 翻译调度与模型请求 | [`engine.rs`](src/engine.rs) 管理翻译生命周期；[`engine/`](src/engine/) 负责请求准备、缓存键、重试和模型回退；[`api/`](src/api/) 处理三种协议的参数、响应和错误分类。 |
-| 缓存和历史记录 | [`store.rs`](src/store.rs) 提供存储入口；[`store/`](src/store/) 管理内存缓存、SQLite、会话历史、异步写入及跨实例缓存失效。 |
-| 诊断和日志 | [`diagnostics.rs`](src/diagnostics.rs) 区分模型检查和网络探测；[`logging/`](src/logging/) 负责脱敏、文件轮换和日志读取。日志与历史文件通过 [`process_lock.rs`](src/process_lock.rs) 分别加锁。 |
-
 ### 线程与数据边界
 
 - **桌面主线程**处理 Windows 消息、快捷键和进度环。界面事件与后台结果通过通道和[唤醒事件](src/desktop/events.rs)协调，键盘钩子不等待网络响应。
 - **翻译与回填线程**由 [`worker.rs`](src/desktop/worker.rs) 启动。`translation-model` 读取剪贴板并调用引擎；`translation-worker` 负责 UI Automation 控件、选区、回填和撤销。预采集尚未完成时，只有对应的就绪通知能唤醒等待中的翻译，旧通知不会触发下一次任务。
 - **本地数据**分开管理。`persist_context = false` 停止保存会话历史，也不会自动清理已有磁盘历史；它不关闭 SQLite 翻译缓存。要禁用磁盘译文缓存，在 `[storage]` 设置 `disk_entries = 0`。上传问题报告时，不要附带私有配置、凭据、缓存数据库或 `chat_contexts/`。
+
+## 逐文件索引
+
+以下路径相对仓库根目录，可直接点击或复制给 AI。Rust 的 `src/模块名.rs` 是模块入口，同名目录放子模块；例如 `src/engine.rs` 和 `src/engine/` 是一个模块。表中单列了测试文件，生产文件末尾也可能有 `#[cfg(test)]` 内联测试。修改行为时，先看入口和调用方，再找相应测试。
+
+[启动与配置](#启动与配置) · [控制台](#控制台) · [桌面调度](#桌面调度) · [输入框与剪贴板](#输入框与剪贴板) · [翻译引擎](#翻译引擎) · [语言与质量](#语言与质量) · [模型接口与诊断](#模型接口与诊断) · [缓存与历史](#缓存与历史) · [日志与进程协调](#日志与进程协调) · [测试与隔离环境](#测试与隔离环境) · [构建与仓库文件](#构建与仓库文件)
+
+### 启动与配置
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/main.rs`](src/main.rs) | 程序入口。解析 `--config` 和子命令，选择启动、初始化、迁移、单次翻译、诊断或清理路径，统一处理退出码。 |
+| [`src/config.rs`](src/config.rs) | 定义 `Config`、`Mode`、热键、进度环、存储等配置类型和默认值；加载 TOML，解析主语言和模式编号。 |
+| [`src/config/validate.rs`](src/config/validate.rs) | `Config::validate` 检查阈值范围、模式与提供商名称、热键参数和提示词约束，决定配置能否生效。 |
+| [`src/config/persistence.rs`](src/config/persistence.rs) | 选择主配置路径、生成缺失文件、原子保存。修改模式、主语言或开关时只更新目标字段，保留注释、BOM 和换行。 |
+| [`src/upstream.rs`](src/upstream.rs) | 把内置默认值和旧 YAML 的主配置、模式、模型转换为当前 `Config`；处理旧字段、协议参数与迁移时的历史策略。 |
+| [`src/upstream_defaults.toml`](src/upstream_defaults.toml) | 编译时嵌入的默认配置数据，包括运行参数、语言规则、模式、语气词和候选模型顺序。不是用户运行目录的配置。 |
+| [`src/credentials.rs`](src/credentials.rs) | 按提供商或共享凭据名读写、删除 Windows 用户凭据。密钥来源的优先顺序由 `Engine::new` 决定。 |
+| [`config.example.toml`](config.example.toml) | 主配置填写示例：主语言、热键、缓存、模型地址、认证和模型扩展参数。新配置的生成逻辑不在此文件。 |
+| [`input_boxes.example.toml`](input_boxes.example.toml) | 回填规则示例：自动识别、应用允许或禁止规则、控件筛选、撤销和重做参数。 |
+
+### 控制台
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/console.rs`](src/console.rs) | 创建交互会话，启动控制台线程，在主线程进入桌面监听；退出时停止诊断并等待缓存写入。 |
+| [`src/console/startup.rs`](src/console/startup.rs) | 配置未就绪时的交互恢复入口。支持编辑、保存主语言或回填开关、重新加载和退出。 |
+| [`src/console/command.rs`](src/console/command.rs) | 把一行输入解析为 `Command`；处理编号、别名、开关值、清除目标及确认或取消。 |
+| [`src/console/session.rs`](src/console/session.rs) | `Session` 执行命令，更新运行状态，协调保存与重载、后台诊断和清除确认。解析成功但操作不生效时查这里。 |
+| [`src/console/menu.rs`](src/console/menu.rs) | 组织模式列表、当前状态、主语言选项、回填提示与帮助文案，决定菜单显示什么。 |
+| [`src/console/screen.rs`](src/console/screen.rs) | 测量终端宽度和字符占位，核对旧画面与输入回显，决定原位重绘还是另起一段。 |
+
+### 桌面调度
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/desktop.rs`](src/desktop.rs) | Windows 桌面模块入口。定义共享设置、焦点信息、预采集和翻译任务等类型，组装桌面运行环境。 |
+| [`src/desktop/hooks.rs`](src/desktop/hooks.rs) | 键鼠与焦点事件入口。识别快捷键、发起预采集，在继续输入或切换目标时使旧授权失效。 |
+| [`src/desktop/state.rs`](src/desktop/state.rs) | `Taps` 记录按下、松开、连击间隔和冷却；检查鼠标顶部排除区，汇总整次手势被拦截的原因。 |
+| [`src/desktop/events.rs`](src/desktop/events.rs) | 定义桌面消息编号与唤醒事件。`Stop` 协调退出请求和正在提交的剪贴板操作，避免中途退出。 |
+| [`src/desktop/message_loop.rs`](src/desktop/message_loop.rs) | 主线程消息循环。分发触发和预采集消息，接收后台结果，处理等待中的手势、进度显示与退出。 |
+| [`src/desktop/worker.rs`](src/desktop/worker.rs) | 创建请求线程、UIA 工作线程和消息通道；分派预采集、翻译、撤销任务，将完成或线程退出事件送回主循环。 |
+| [`src/desktop/job.rs`](src/desktop/job.rs) | `read_and_translate` 协调剪贴板读取、采集完成和会话等待；`translate_job` 复核授权，决定复制、回填、恢复原文或取消。 |
+| [`src/desktop/ring.rs`](src/desktop/ring.rs) | 进度环窗口的绘制、动画定时、显示与隐藏；按显示器 DPI 缩放，并避开屏幕边界。 |
+
+### 输入框与剪贴板
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/desktop/clipboard.rs`](src/desktop/clipboard.rs) | 读取 Unicode 文本，核对剪贴板版本和所有者，提交译文；清空后写入失败时尝试恢复纯文本备份。 |
+| [`src/desktop/input_rules.rs`](src/desktop/input_rules.rs) | 加载、匹配并保存 `input_boxes.toml`；合并应用授权、禁止规则、自动识别和撤销设置，区分新装与旧配置。 |
+| [`src/desktop/edit_target.rs`](src/desktop/edit_target.rs) | UI Automation 客户端。核实控件身份、可写性和应用归属，采集草稿，规划替换范围，选择写入通道并复查结果。 |
+| [`src/desktop/selection.rs`](src/desktop/selection.rs) | `Snapshot` 记录选区与周边指纹，处理换行位置差异，定位仍存在或已被触发空格覆盖的原选区。 |
+| [`src/desktop/native_edit.rs`](src/desktop/native_edit.rs) | 原生 Win32 Edit 专用路径。首个空格前快速核实全选，计算差异范围，限时发送选区替换消息。 |
+| [`src/desktop/pointer.rs`](src/desktop/pointer.rs) | 独立观察线程核对鼠标位置和控件身份；`Permit` 与 `Guard` 判断点击、滚动或焦点变化后能否继续写入。 |
+| [`src/desktop/context.rs`](src/desktop/context.rs) | 结合窗口生命周期、标题和 UIA 证据确定会话范围，归一化动态计数。它决定历史能否复用，不授予回填权限。 |
+| [`src/desktop/undo.rs`](src/desktop/undo.rs) | 管理每次回填的内存版本、有效期和重做分支；处理 `Ctrl+Z`、`Ctrl+Y` 前复核控件、内容与授权。 |
+
+### 翻译引擎
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/engine.rs`](src/engine.rs) | `Engine::new` 解析凭据并组装模型、网络、提示词和存储。协调单次与桌面翻译，在 `finish` 中提交缓存及会话历史。 |
+| [`src/engine/prepare.rs`](src/engine/prepare.rs) | `prepare` 校验原文、判断方向、选取可用历史、渲染提示词并复核缓存，生成本次请求计划 `Plan`。 |
+| [`src/engine/keys.rs`](src/engine/keys.rs) | 生成模式范围、会话键和译文缓存键。主语言切换、历史兼容或不同会话共用错误缓存时查这里。 |
+| [`src/engine/network.rs`](src/engine/network.rs) | 处理请求间隔、退避重试、取消和候选模型切换；把响应交给质量模块，返回首个合格译文。 |
+
+### 语言与质量
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/language.rs`](src/language.rs) | 统一主语言列表、显示名、别名与语言代码，区分用户输入和质量规则使用的代码。 |
+| [`src/prompt.rs`](src/prompt.rs) | `direction_with_options` 根据主语言、模式和检测结果确定方向与角色；`Compiled` 校验、编译并渲染模板及历史。 |
+| [`src/default_prompt.xml`](src/default_prompt.xml) | 内置翻译指令模板。定义模型角色、输出约束、语气和原文等变量的位置；不负责判定语言方向。 |
+| [`src/quality.rs`](src/quality.rs) | 提供共享的 `Settings`、默认策略和文字判断辅助函数，包含混合语言、短句、阈值等回归测试。 |
+| [`src/quality/policy.rs`](src/quality/policy.rs) | 解析并校验检测权重、语言特征、语言组、语言对和评分阈值，编译匹配规则。 |
+| [`src/quality/detection.rs`](src/quality/detection.rs) | 综合文字体系、语言特征、统计检测和提示信息判断源语言，处理短文本与混合文字。 |
+| [`src/quality/assessment.rs`](src/quality/assessment.rs) | 清洗模型输出，检查目标文字、残留、重复、长度和标签等问题，按策略评分或拒绝候选译文。 |
+| [`src/quality/similarity.rs`](src/quality/similarity.rs) | 规范化比较文本，计算短句和字符片段相似度，辅助识别复述原文或改动不足。 |
+
+### 模型接口与诊断
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/api.rs`](src/api.rs) | 校验提供商配置，构造客户端、端点和认证信息，发送 HTTP 请求、限量读取正文并维护模型状态。 |
+| [`src/api/request.rs`](src/api/request.rs) | 把同一提示词和扩展参数映射到 OpenAI、Anthropic、Gemini 各自的请求结构，处理参数别名。 |
+| [`src/api/response.rs`](src/api/response.rs) | 从三种响应格式提取有效文本，检查结束原因、拒答和异常结构，区分正文与其他内容块。 |
+| [`src/api/error.rs`](src/api/error.rs) | 将网络、状态码和读取错误归类为 `RequestError`，标记可重试类别，生成不含原始请求地址的提示。 |
+| [`src/diagnostics.rs`](src/diagnostics.rs) | 使用独立配置快照执行模型探测和 TCP 检查，显示配置与验证状态，管理后台诊断的并发和停止。 |
+
+### 缓存与历史
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/store.rs`](src/store.rs) | `Store` 初始化存储后端，管理容量与过期策略、定时清理、显式清除及统计。区分译文缓存和会话历史。 |
+| [`src/store/cache.rs`](src/store/cache.rs) | 按内存、待写队列、磁盘查找译文；处理正反向缓存、容量淘汰、刷新和内存清除。 |
+| [`src/store/history.rs`](src/store/history.rs) | 按会话加载、追加和裁剪对话轮次，区分仅内存、SQLite 和历史文件，处理历史文件的归属校验与清理。 |
+| [`src/store/database.rs`](src/store/database.rs) | 打开 SQLite，建表并兼容旧时间戳字段；批量事务写入、容量淘汰及数据库错误分类。 |
+| [`src/store/writer.rs`](src/store/writer.rs) | 后台 `translation-cache` 写入队列，控制延迟、批量大小、失败重试及保存和退出时的等待。 |
+| [`src/store/epoch.rs`](src/store/epoch.rs) | 以数据库中的清除版本为准，通过 `.generation` 映射文件通知其他实例，使旧缓存及待写数据失效。 |
+
+### 日志与进程协调
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`src/logging.rs`](src/logging.rs) | 日志入口和 `app_log!` 宏。关联任务号、级别与源码位置，协调控制台输出、后台写入和退出刷新。 |
+| [`src/logging/file.rs`](src/logging/file.rs) | 管理日志文件句柄、条数配额、备份轮换和末尾读取；外部移走或替换文件后重新打开当前路径。 |
+| [`src/logging/redaction.rs`](src/logging/redaction.rs) | `sanitize` 遮蔽地址、认证头、密钥和令牌，处理终端转义序列及控制字符。 |
+| [`src/process_lock.rs`](src/process_lock.rs) | 为日志和历史文件提供独立的跨进程锁。Windows 使用命名互斥量，Unix 使用文件锁。 |
+
+### 测试与隔离环境
+
+| 文件 | 覆盖范围 |
+|---|---|
+| [`src/test_support.rs`](src/test_support.rs) | 共享离线 HTTP 测试工具：创建回环服务、捕获请求头和正文、构造测试提供商、核对连接关闭。 |
+| [`src/api/tests.rs`](src/api/tests.rs) | 检查协议参数、认证、请求和响应边界、服务错误及正文超时分类。 |
+| [`src/console/tests.rs`](src/console/tests.rs) | 检查命令解析、菜单排版、忙碌时切换、配置保存失败、重载与删除确认。 |
+| [`src/engine/tests.rs`](src/engine/tests.rs) | 检查翻译方向、模型回退、重试、取消、上下文隔离、缓存复核与重载后的兼容性。 |
+| [`src/store/tests.rs`](src/store/tests.rs) | 检查缓存淘汰、历史过期、多实例清除、数据库忙碌、写入故障和重启恢复。 |
+| [`src/desktop/smoke.rs`](src/desktop/smoke.rs) | 检查预采集、工作线程通知、退出、原生剪贴板和进度环。涉及真实桌面的部分用例默认跳过。 |
+| [`src/desktop/e2e.rs`](src/desktop/e2e.rs) | 组织桌面端到端场景：原生控件、真实 UIA、模拟输入事件、焦点变化、回填与剪贴板恢复。运行条件见[开发与构建](#开发与构建)。 |
+| [`src/desktop/e2e/station.rs`](src/desktop/e2e/station.rs) | 创建并释放专用 Windows 窗口站和桌面，让测试线程使用隔离的剪贴板，拒绝复用已有窗口站。 |
+| [`src/desktop/e2e/diagnostics.rs`](src/desktop/e2e/diagnostics.rs) | 测试专用日志接收器。把交付结果关联到已完成任务，并断言日志不泄漏原文、译文或草稿。 |
+
+### 构建与仓库文件
+
+| 文件 | 职责与定位线索 |
+|---|---|
+| [`Cargo.toml`](Cargo.toml) | Rust 包信息、依赖、Windows API 功能开关及 Release 优化配置。 |
+| [`Cargo.lock`](Cargo.lock) | Cargo 锁定的依赖版本和校验信息，供 `--locked` 构建复用。 |
+| [`build-release.ps1`](build-release.ps1) | 检查 Windows x64 工具链，准备编译缓存，必要时映射盘符；成功后将 EXE 替换到发布目录。 |
+| [`build/gnu-linker.rs`](build/gnu-linker.rs) | GNU 链接器包装程序。把链接参数和 `@` 响应文件里的非 ASCII 缓存路径换成盘符别名，再调用 GCC。 |
+| [`.github/workflows/windows-exe.yml`](.github/workflows/windows-exe.yml) | GitHub Actions 构建、版本冒烟检查和 Release 发布；发布前确认 `main` 仍指向本次构建的提交。 |
+| [`.gitignore`](.gitignore) | 排除本地配置、凭据文件、数据库、日志、缓存和构建目录。不能清除已经提交的敏感内容。 |
+| [`AGENTS.md`](AGENTS.md) | 面向编码助手的项目交付约定：回归验证、构建、缓存保留和提交范围。 |
+| [`README.md`](README.md) | 使用说明、排障步骤、架构图与本索引。新增、移动或删除文件时应同步更新对应链接和职责。 |
+| [`LICENSE`](LICENSE) | 项目采用的 GNU GPL 第 3 版许可正文，具体许可标识见 `Cargo.toml`。 |
 
 ## 开发与构建
 
